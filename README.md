@@ -91,3 +91,7 @@ Verified by automated tests against a real database: the five-language rule pars
 ## Not built yet
 
 Inventory tracking, multiple branches and supplier reconciliation (phase 3); approved WhatsApp template messages for out-of-window summaries; a UI for editing categories on the web (add by chat works: "add category Packaging"); charts beyond the daily bars and ranked lists.
+
+## Items vs categories
+
+People say **items** ("milk", "cups", "petrol"); the app decides the broad **category** ("Groceries & Ingredients", "Supplies & Stationery", "Fuel & Gas"). The item is kept as the entry's description and shown beside its category ("Milk (Groceries & Ingredients)"). Questions, edits and undo can name either: "spend on milk" filters by item, "spend on groceries" covers the whole group. An unknown word is classified into one of the business's own categories, and a correction teaches the app. Migration `20261213100000_items_and_categories` moves existing entries from old item-level categories to their groups (item names kept) and merges budgets/repeats accordingly.

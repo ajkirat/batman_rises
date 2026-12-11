@@ -104,11 +104,15 @@ describe.skipIf(!up)("ledger (real Postgres)", () => {
 
   it("finds yesterday's milk by words, and 'the last one'", async () => {
     const { db } = await newBusiness();
-    await recordTransaction(db, R({ type: "PURCHASE", categorySlug: "milk", date: "2026-12-10", amountMinor: 50000 }), actor, prov());
+    await recordTransaction(db, R({ type: "PURCHASE", categorySlug: "groceries", description: "Milk", date: "2026-12-10", amountMinor: 50000 }), actor, prov());
     await recordTransaction(db, R({ amountMinor: 12000 }), actor, prov());
-    const m = await findTargets(db, { which: null, category: "milk", party: null, date: "2026-12-10", amount: 500, type: null }, []);
+    const m = await findTargets(db, { which: null, category: null, item: "Milk", party: null, date: "2026-12-10", amount: 500, type: null }, []);
     expect(m).toHaveLength(1);
-    const last = await findTargets(db, { which: "last", category: null, party: null, date: null, amount: null, type: null }, []);
+    const byGroup = await findTargets(db, { which: null, category: "groceries", item: null, party: null, date: "2026-12-10", amount: 500, type: null }, []);
+    expect(byGroup).toHaveLength(1);
+    const other = await findTargets(db, { which: null, category: null, item: "Sugar", party: null, date: "2026-12-10", amount: 500, type: null }, []);
+    expect(other).toHaveLength(0);
+    const last = await findTargets(db, { which: "last", category: null, item: null, party: null, date: null, amount: null, type: null }, []);
     expect(last[0].amountMinor).toBe(12000);
   });
 

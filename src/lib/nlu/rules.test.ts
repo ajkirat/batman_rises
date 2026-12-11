@@ -11,7 +11,7 @@ describe("spec examples: recording", () => {
   it("English: three expenses in one sentence", () => {
     const r = rec("Today I spent 300 on milk, 150 on sugar and 100 on tea powder.");
     expect(r.intent).toBe("record");
-    expect(r.drafts.map((d) => [d.amount, d.category])).toEqual([[300, "milk"], [150, "sugar"], [100, "tea_powder"]]);
+    expect(r.drafts.map((d) => [d.amount, d.category])).toEqual([[300, "groceries"], [150, "groceries"], [100, "groceries"]]);
     expect(r.drafts.every((d) => d.type === "PURCHASE" || d.type === "EXPENSE")).toBe(true);
     expect(r.drafts.every((d) => d.date === "2026-12-11")).toBe(true);
   });
@@ -24,42 +24,42 @@ describe("spec examples: recording", () => {
     const r = rec("Anna, ivattu 2500 sales aaythu, 600 milk, 200 sugar, 150 petrol kharchu.");
     expect(r.drafts.map((d) => [d.type, d.amount, d.category])).toEqual([
       ["INCOME", 2500, "sales"],
-      ["PURCHASE", 600, "milk"],
-      ["PURCHASE", 200, "sugar"],
-      ["EXPENSE", 150, "petrol"],
+      ["PURCHASE", 600, "groceries"],
+      ["PURCHASE", 200, "groceries"],
+      ["EXPENSE", 150, "fuel"],
     ]);
     expect(r.language).toBe("kn");
   });
   it("Hindi single lines", () => {
-    expect(row("Aaj 500 ka doodh liya.")[0]).toEqual(["PURCHASE", 500, "milk", undefined]);
-    expect(row("200 rupaye petrol mein gaye.")[0]).toEqual(["EXPENSE", 200, "petrol", undefined]);
+    expect(row("Aaj 500 ka doodh liya.")[0]).toEqual(["PURCHASE", 500, "groceries", undefined]);
+    expect(row("200 rupaye petrol mein gaye.")[0]).toEqual(["EXPENSE", 200, "fuel", undefined]);
     expect(row("1500 ka maal becha.")[0].slice(0, 2)).toEqual(["INCOME", 1500]);
   });
   it("Kannada lines", () => {
-    expect(row("Ivattu 500 rupees haal tagonde.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("200 petrol ge kharch aaythu.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "petrol"]);
+    expect(row("Ivattu 500 rupees haal tagonde.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("200 petrol ge kharch aaythu.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "fuel"]);
     expect(row("1500 sales aaythu.")[0].slice(0, 2)).toEqual(["INCOME", 1500]);
   });
   it("Telugu lines", () => {
-    expect(row("Ivala 500 paal konnanu.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("Petrol ki 200 kharchu ayyindi.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "petrol"]);
+    expect(row("Ivala 500 paal konnanu.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("Petrol ki 200 kharchu ayyindi.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "fuel"]);
     expect(row("1500 sales vachayi.")[0].slice(0, 2)).toEqual(["INCOME", 1500]);
   });
   it("Malayalam lines", () => {
-    expect(row("Innu 500 roopaykku paal vaangi.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("Petrolinu 200 chilavaayi.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "petrol"]);
+    expect(row("Innu 500 roopaykku paal vaangi.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("Petrolinu 200 chilavaayi.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "fuel"]);
     expect(row("1500 roopayude sale undayi.")[0].slice(0, 2)).toEqual(["INCOME", 1500]);
   });
   it("English lines", () => {
-    expect(row("Bought milk for 500.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("Paid 200 for petrol.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "petrol"]);
+    expect(row("Bought milk for 500.")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("Paid 200 for petrol.")[0].slice(0, 3)).toEqual(["EXPENSE", 200, "fuel"]);
     expect(row("Sold goods worth 1,500.")[0].slice(0, 2)).toEqual(["INCOME", 1500]);
   });
   it("native script", () => {
-    expect(row("आज 500 का दूध लिया")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("ಇವತ್ತು 500 ರೂಪಾಯಿ ಹಾಲು ತಗೊಂಡೆ")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("ఇవాళ 500 పాలు కొన్నాను")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
-    expect(row("ഇന്ന് 500 രൂപയ്ക്ക് പാൽ വാങ്ങി")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "milk"]);
+    expect(row("आज 500 का दूध लिया")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("ಇವತ್ತು 500 ರೂಪಾಯಿ ಹಾಲು ತಗೊಂಡೆ")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("ఇవాళ 500 పాలు కొన్నాను")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
+    expect(row("ഇന്ന് 500 രൂപയ്ക്ക് പാൽ വാങ്ങി")[0].slice(0, 3)).toEqual(["PURCHASE", 500, "groceries"]);
   });
   it("quantity is not the amount", () => {
     const d = rec("Bought 10 kg sugar for 450").drafts[0];
@@ -136,8 +136,8 @@ describe("queries, edits, undo", () => {
   it("queries in English", () => {
     expect(q("How much did I spend today?")).toMatchObject({ metric: "spend", period: "today" });
     expect(q("How much did I earn this week?")).toMatchObject({ metric: "income", period: "this_week" });
-    expect(q("How much did I spend on petrol this month?")).toMatchObject({ metric: "spend", category: "petrol", period: "this_month" });
-    expect(q("How much money did I spend on milk this month?")).toMatchObject({ metric: "spend", category: "milk" });
+    expect(q("How much did I spend on petrol this month?")).toMatchObject({ metric: "spend", item: "Petrol and fuel", period: "this_month" });
+    expect(q("How much money did I spend on milk this month?")).toMatchObject({ metric: "spend", item: "Milk" });
     expect(q("Which supplier did I pay the most?")).toMatchObject({ metric: "top_suppliers" });
     expect(q("Who has not paid me?")).toMatchObject({ metric: "receivables" });
     expect(q("Compare this month with last month.")).toMatchObject({ metric: "compare" });
@@ -154,12 +154,12 @@ describe("queries, edits, undo", () => {
   });
   it("queries in other languages", () => {
     expect(q("Aaj kitna kharch hua?")).toMatchObject({ metric: "spend", period: "today" });
-    expect(q("Ee month milk ge eshtu kharchu madidini?")).toMatchObject({ metric: "spend", category: "milk", period: "this_month" });
+    expect(q("Ee month milk ge eshtu kharchu madidini?")).toMatchObject({ metric: "spend", item: "Milk", period: "this_month" });
   });
   it("edit: change yesterday's milk expense from 500 to 450", () => {
     const r = rec("Change yesterday's milk expense from 500 to 450");
     expect(r.intent).toBe("edit");
-    expect(r.edit?.target).toMatchObject({ category: "milk", date: "2026-12-10", amount: 500 });
+    expect(r.edit?.target).toMatchObject({ item: "Milk", date: "2026-12-10", amount: 500 });
     expect(r.edit?.change.amount).toBe(450);
   });
   it("correction: no, that was 450, not 500", () => {

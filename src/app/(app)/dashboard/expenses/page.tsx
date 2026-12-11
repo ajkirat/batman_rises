@@ -29,7 +29,7 @@ export default async function Expenses({ searchParams }: { searchParams: Promise
         <div className="md:col-span-2">
           <Card title={`Entries (${spend.length})`}>
             <div className="overflow-x-auto"><table className="w-full text-sm"><tbody>
-              {spend.slice(0, 100).map((r) => <tr key={r.id} className="border-t"><td className="py-1 pr-3 text-slate-500">{r.date}</td><td className="pr-3">{r.categoryName ?? r.type}{r.partyName ? ` · ${r.partyName}` : ""}</td><td className="text-right tabular-nums">{inr(r.amountMinor)}</td></tr>)}
+              {spend.slice(0, 100).map((r) => <tr key={r.id} className="border-t"><td className="py-1 pr-3 text-slate-500">{r.date}</td><td className="pr-3">{r.description ? `${r.description} · ` : ""}<span className={r.description ? "text-slate-500" : ""}>{r.categoryName ?? r.type}</span>{r.partyName ? ` · ${r.partyName}` : ""}</td><td className="text-right tabular-nums">{inr(r.amountMinor)}</td></tr>)}
             </tbody></table></div>
           </Card>
         </div>

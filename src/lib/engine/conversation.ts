@@ -2,7 +2,7 @@ import "server-only";
 // The channel-agnostic heart of the product. A message arrives (text, a voice transcript or a button tap) and replies leave.
 // WhatsApp, a future SMS/Telegram adapter or the tests all talk to this one function; nothing here knows about Meta.
 import { Prisma } from "@/generated/prisma/client";
-import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catalog";
+import { BUSINESS_TYPE_BY_KEY, categoryLabel, itemLabel, guessBusinessType } from "../catalog";
 import { decrypt, encrypt, hashPin, normalizePhone, phoneHash, verifyPin, waNumber } from "../crypto";
 import { rawDb } from "../db";
 import { endOfMonth, startOfMonth, todayIn, type DateStr } from "../dates";
@@ -492,7 +492,7 @@ async function rememberAlias(env: Env, slug: string, alias: string) {
 }
 
 async function startUndo(env: Env, target: Target | null): Promise<OutMsg[]> {
-  const found = await findTargets(env.db, target ?? { which: "last", category: null, party: null, date: null, amount: null, type: null }, env.ctx.parties);
+  const found = await findTargets(env.db, target ?? { which: "last", category: null, item: null, party: null, date: null, amount: null, type: null }, env.ctx.parties);
   if (!found.length) return [{ text: t(env.lang, "undo.none") }];
   if (found.length > 1) return pickFrom(env, found, "undo", null);
   return confirmUndo(env, found[0]);
@@ -629,7 +629,7 @@ async function tipAfterRecording(env: Env, batch: Batch, saved: SavedItem[]): Pr
   const first = saved[0];
   const example: Record<string, string | number> = {
     amt: first ? Math.round(first.amountMinor / 100) : 500,
-    item: first?.categorySlug && first.categoryName ? categoryLabel(first.categorySlug, first.categoryName, env.lang) : first?.description ?? "milk",
+    item: first?.description ? itemLabel(first.description, env.lang).toLowerCase() : first?.categorySlug && first.categoryName ? categoryLabel(first.categorySlug, first.categoryName, env.lang) : "milk",
     name: first?.partyName ?? "Ramesh",
   };
   const ct = batch.asked?.length ? clarifyTip(c, batch.asked, env.today, sd) : null;
@@ -955,7 +955,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
     const q = MENU_QUERIES[verb];
     if (!q) return [{ text: t(lang, "stale") }];
     if (!can(role, "query.full") && (q.period !== "today" || q.metric !== "spend")) return [{ text: t(lang, "perm.denied") }];
-    const spec = { metric: q.metric, period: q.period, from: null, to: null, category: null, party: null, minAmount: null, maxAmount: null, breakdown: false, limit: null };
+    const spec = { metric: q.metric, period: q.period, from: null, to: null, category: null, item: null, party: null, minAmount: null, maxAmount: null, breakdown: false, limit: null };
     return [withMenu(await runQuery(spec, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
   }
   switch (verb) {

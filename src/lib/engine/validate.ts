@@ -1,6 +1,6 @@
 // Financial validation. The interpreter proposes; this decides. Nothing reaches the ledger without passing through here, and anything uncertain
 // becomes a question or a confirmation. Pure functions: no database, no network, fully testable.
-import { ITEM_BY_SLUG } from "../catalog";
+import { CATEGORY_BY_SLUG, ITEM_BY_SLUG } from "../catalog";
 import { NEEDS_PARTY, PARTY_KIND_FOR, type CategoryKind, type PartyKind, type PaymentMode, type TxnMeta, type TxnType } from "../domain";
 import { addDays, diffDays, type DateStr } from "../dates";
 import { rupeesToMinor } from "../money";
@@ -75,8 +75,12 @@ export function findCategory(text: string | null, cats: CatInfo[]): CatInfo | nu
   if (bySlug) return bySlug;
   const hit = cats.find((c) => key(c.name) === k || key(c.slug.replace(/_/g, " ")) === k || c.aliases.some((a) => key(a) === k));
   if (hit) return hit;
+  const cat = CATEGORY_BY_SLUG.get(text);
+  if (cat) return { slug: cat.slug, name: cat.names.en, kind: cat.kind, aliases: [] };
+  // An item named where a category was expected ("milk"): its category is the group it belongs to
   const item = ITEM_BY_SLUG.get(text);
-  return item ? { slug: item.slug, name: item.names.en, kind: item.kind, aliases: [] } : null;
+  const group = item ? CATEGORY_BY_SLUG.get(item.group) : null;
+  return group ? { slug: group.slug, name: group.names.en, kind: group.kind, aliases: [] } : null;
 }
 
 /** Same rule everywhere: what was bought decides whether it is stock or a running cost. */
@@ -153,7 +157,7 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
     return ask(d, {
       kind: "type",
       options: [
-        opt("sale", "opt.sale", { type: "INCOME", category: d.category && ITEM_BY_SLUG.get(d.category)?.kind === "INCOME" ? d.category : "sales", ambiguity: null }),
+        opt("sale", "opt.sale", { type: "INCOME", category: d.category && CATEGORY_BY_SLUG.get(d.category)?.kind === "INCOME" ? d.category : "sales", ambiguity: null }),
         opt("expense", "opt.expense", { type: "EXPENSE", ambiguity: null }),
         opt("purchase", "opt.purchase", { type: "PURCHASE", ambiguity: null }),
         opt("owner", "opt.owner_took", { type: "OWNER_WITHDRAWAL", ambiguity: null }),
@@ -197,7 +201,7 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
     const pool = ctx.categories.filter((c) => c.kind === "STOCK" || c.kind === "OPERATING").sort((a, b) => (ctx.categoryStats[b.slug]?.n ?? 0) - (ctx.categoryStats[a.slug]?.n ?? 0)).slice(0, 8);
     return ask({ ...d, type }, { kind: "what_for", options: [...pool.map((c) => ({ ...opt(c.slug, "opt.keep", { category: c.slug, ambiguity: null }), cat: { slug: c.slug, name: c.name } })), opt("other_exp", "opt.other_expense", {}, ["what_for"])], params: { amt } });
   }
-  const description = d.description ?? (cat ? null : d.category && !ITEM_BY_SLUG.has(d.category) ? d.category : null);
+  const description = d.description ?? (cat ? null : d.category && !CATEGORY_BY_SLUG.has(d.category) ? d.category : null);
 
   // 5. The people a type needs.
   let paymentMode: PaymentMode = d.paymentMode ?? "CASH";

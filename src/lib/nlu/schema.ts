@@ -55,7 +55,8 @@ export const QuerySchema = z.object({
   period: nul(z.enum(PERIOD_NAMES)),
   from: nul(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   to: nul(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
-  category: nul(z.string().max(80)),
+  category: nul(z.string().max(80)), // a broad category (groceries, supplies, fuel...)
+  item: nul(z.string().max(80)), // a specific item the person named (milk, cups); use this OR category, not both
   party: nul(z.string().max(80)),
   minAmount: nul(z.number().nonnegative()),
   maxAmount: nul(z.number().nonnegative()),
@@ -68,6 +69,7 @@ export type QuerySpec = z.infer<typeof QuerySchema>;
 export const TargetSchema = z.object({
   which: nul(z.enum(["last"])),
   category: nul(z.string().max(80)),
+  item: nul(z.string().max(80)),
   party: nul(z.string().max(80)),
   date: nul(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   amount: nul(z.number().positive()),

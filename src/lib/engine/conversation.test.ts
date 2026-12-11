@@ -202,11 +202,11 @@ describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
     vi.stubGlobal("fetch", async () => {
       n++;
       // 1st call: the interpreter (fails -> rules); 2nd: the classifier picks a real slug and one invented slug
-      return n === 1 ? new Response("x", { status: 500 }) : new Response(JSON.stringify({ content: [{ type: "tool_use", input: { picks: [{ item: "ginger", slug: "sugar" }, { item: "other", slug: "made_up" }] } }] }), { status: 200 });
+      return n === 1 ? new Response("x", { status: 500 }) : new Response(JSON.stringify({ content: [{ type: "tool_use", input: { picks: [{ item: "ginger", slug: "groceries" }, { item: "other", slug: "made_up" }] } }] }), { status: 200 });
     });
     await send(phone, "ginger 40");
     const t = await db.transaction.findFirstOrThrow({ include: { category: true } });
-    expect(t.category?.slug).toBe("sugar");
+    expect(t.category?.slug).toBe("groceries");
   });
 
   it("correcting the category teaches the app: the same word goes there next time", async () => {
@@ -216,7 +216,7 @@ describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
     await tap(phone, firstButton(r, 0));
     await send(phone, "newspaper 45");
     const rows = await db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null }, include: { category: true }, orderBy: { seq: "asc" } });
-    expect(rows.at(-1)?.category?.slug).toBe("cups");
+    expect(rows.at(-1)?.category?.slug).toBe("supplies");
   });
 });
 
@@ -254,11 +254,11 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
     const r = await send(phone, "newspaper 30");
     const list = await tap(phone, btn(r, /Change category/));
     expect(list[0].list!.rows.length).toBeGreaterThan(3);
-    const cupsRow = list[0].list!.rows.find((x) => x.id.endsWith(":cups"))!;
+    const cupsRow = list[0].list!.rows.find((x) => x.id.endsWith(":supplies"))!;
     expect(all(await tap(phone, cupsRow.id))).toContain("Updated");
     await send(phone, "newspaper 45");
     const rows = await db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null }, include: { category: true }, orderBy: { seq: "asc" } });
-    expect(rows.map((x) => x.category?.slug)).toEqual(["cups", "cups"]);
+    expect(rows.map((x) => x.category?.slug)).toEqual(["supplies", "supplies"]);
   });
 
   it("Fix one lets you choose which entry, then the category", async () => {
@@ -503,7 +503,7 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
   it("a budget is set by tapping a category and typing only the amount", async () => {
     const { phone, db } = await englishShop();
     await send(phone, "milk 600");
-    const r = await newBudget(phone, /Milk/i, "₹5,000");
+    const r = await newBudget(phone, /Groceries/i, "₹5,000");
     expect(all(r)).toMatch(/₹5,000 a month/);
     expect(all(r)).toContain("₹600");
     const b = await db.budget.findMany();
@@ -516,7 +516,7 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
   it("a word that is not an amount is a new message, not a budget", async () => {
     const { phone, db } = await englishShop();
     const pick = await tap(phone, "a:bnew:0");
-    await tap(phone, idOf(pick, /Milk/i));
+    await tap(phone, idOf(pick, /Groceries/i));
     await send(phone, "milk 300"); // an expense, not a budget of 300
     expect(await db.budget.count()).toBe(0);
     expect(await db.transaction.count()).toBe(1);
@@ -525,11 +525,11 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
   it("warns once at 80% and once when over, never again for the same month, and not on other categories", async () => {
     const { phone } = await englishShop();
     await send(phone, "milk 100");
-    await newBudget(phone, /Milk/i, "1000");
-    expect(all(await send(phone, "sugar 900"))).not.toMatch(/budget/i); // other category
-    expect(all(await send(phone, "milk 700"))).toMatch(/Heads up: Milk has used 80%/);
+    await newBudget(phone, /Groceries/i, "1000");
+    expect(all(await send(phone, "petrol 900"))).not.toMatch(/budget/i); // other category
+    expect(all(await send(phone, "milk 700"))).toMatch(/Heads up: Groceries & Ingredients has used 80%/);
     expect(all(await send(phone, "milk 10"))).not.toMatch(/budget/i); // already warned
-    expect(all(await send(phone, "milk 300"))).toMatch(/Milk is over budget this month: ₹1,110 against ₹1,000/);
+    expect(all(await send(phone, "milk 300"))).toMatch(/Groceries & Ingredients is over budget this month: ₹1,110 against ₹1,000/);
     expect(all(await send(phone, "milk 50"))).not.toMatch(/budget/i);
   });
 
@@ -542,7 +542,7 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
   it("change amount and remove, and staff cannot touch budgets", async () => {
     const { phone, db } = await englishShop();
     await send(phone, "milk 100");
-    await newBudget(phone, /Milk/i, "1000");
+    await newBudget(phone, /Groceries/i, "1000");
     const id = (await db.budget.findFirst())!.id;
     const show = await tap(phone, `a:bshow:${id}`);
     await tap(phone, idOf(show, /Change amount/));
@@ -649,10 +649,10 @@ describe.skipIf(!up)("incomplete sentences get smart follow-ups", () => {
     expect(all(q)).toMatch(/what was it for/i);
     expect(await db.transaction.count()).toBe(0);
     const rows = rowsOf(q);
-    const milk = rows.find((r) => /milk/i.test(r.title))!;
+    const milk = rows.find((r) => /groceries/i.test(r.title))!;
     expect(all(await tap(phone, milk.id))).toContain("₹500");
     const t = await db.transaction.findFirst({ include: { category: true } });
-    expect(t!.category!.slug).toBe("milk");
+    expect(t!.category!.slug).toBe("groceries");
   });
 
   it("'Other expense' is always there, so nobody is stuck", async () => {
@@ -760,7 +760,7 @@ describe.skipIf(!up)("soft coaching", () => {
     expect(all(r)).toMatch(/Recorded/);
     const tip = tipIn(r)!;
     expect(tip.text).toMatch(/only if useful/i);
-    expect(tip.text).toMatch(/“paid 500 for \w+”/); // their amount and the category they just tapped
+    expect(tip.text).toMatch(/“paid 500 for [^”]+”/); // their amount and the category they just tapped
     expect(tip.buttons).toBeUndefined();
     expect(tip.text).not.toMatch(/wrong|mistake|should|must|incorrect/i); // never a scolding
     expect(all(r)).not.toMatch(/no more tips/i);
@@ -795,7 +795,7 @@ describe.skipIf(!up)("soft coaching", () => {
     const { phone } = await englishShop();
     await send(phone, "ramesh ko 500 udhaar diya");
     await send(phone, "milk 100");
-    const third = await send(phone, "sugar 100");
+    const third = await send(phone, "petrol 120");
     const tip = third.find((x) => /did you know/i.test(x.text))!;
     expect(tip.text).toMatch(/udhaar book/i);
     expect(tip.buttons!.map((b) => b.id)).toEqual(["a:udhaar"]);
@@ -804,8 +804,8 @@ describe.skipIf(!up)("soft coaching", () => {
   it("feature tips skip what they already use, and come at most once a day", async () => {
     const { phone, db } = await englishShop();
     await send(phone, "milk 100");
-    await send(phone, "sugar 100");
-    const third = await send(phone, "tea powder 100");
+    await send(phone, "petrol 110");
+    const third = await send(phone, "cups 120");
     expect(third.find((x) => /did you know/i.test(x.text))!.text).toMatch(/photo of a bill/i);
     expect(all(await send(phone, "milk 50"))).not.toMatch(/did you know/i); // once a day
     await send(phone, "milk 60", { method: "VOICE" }); // they already use voice
@@ -846,3 +846,34 @@ describe.skipIf(!up)("soft coaching", () => {
     expect(all(await tap(phone, "a:tour:2"))).not.toContain("₹10"); // pressing the sample button again later does nothing
   });
 });
+
+describe.skipIf(!up)("items are not categories", () => {
+  it("the shopkeeper names the item; the app files it under a broad category and shows both", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const a = all(await send(phone, "milk 300"));
+    expect(a).toMatch(/Milk \(Groceries/);
+    await send(phone, "cups 120");
+    await send(phone, "petrol 200");
+    const rows = await db.transaction.findMany({ include: { category: true }, orderBy: { seq: "asc" } });
+    expect(rows.map((r) => [r.description, r.category?.slug])).toEqual([["Milk", "groceries"], ["Cups and plates", "supplies"], ["Petrol and fuel", "fuel"]]);
+  });
+
+  it("questions can be about one item or its whole category", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    await send(phone, "sugar 200");
+    expect(all(await send(phone, "how much did I spend on milk today?"))).toContain("₹300");
+    expect(all(await send(phone, "how much did I spend on groceries today?"))).toContain("₹500");
+  });
+
+  it("undo can name an item", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    await send(phone, "sugar 200");
+    const r = await send(phone, "undo milk");
+    expect(all(r)).toMatch(/Milk/);
+    expect(all(r)).not.toMatch(/Sugar/);
+    expect(await db.transaction.count()).toBeGreaterThanOrEqual(2);
+  });
+});
+

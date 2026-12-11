@@ -13,7 +13,7 @@ describe("validation", () => {
   it("a clear expense is ready, with date and cash defaults", () => {
     const o = validateDraft(d({ type: "EXPENSE", amount: 200, category: "petrol" }), ctx());
     expect(o.status).toBe("ready");
-    if (o.status === "ready") expect(o.txn).toMatchObject({ amountMinor: 20000, categorySlug: "petrol", date: "2026-12-11", paymentMode: "CASH" });
+    if (o.status === "ready") expect(o.txn).toMatchObject({ amountMinor: 20000, categorySlug: "fuel", date: "2026-12-11", paymentMode: "CASH" });
   });
   it("milk bought is stock (purchase); petrol bought is a running cost (expense)", () => {
     const a = validateDraft(d({ type: "EXPENSE", amount: 300, category: "milk" }), ctx());
@@ -77,7 +77,7 @@ describe("validation", () => {
     expect((validateDraft(d({ type: "OWNER_WITHDRAWAL", amount: 50000 }), ctx()) as { reason: string }).reason).toBe("big");
   });
   it("an amount far above usual for that category is questioned", () => {
-    const o = validateDraft(d({ type: "PURCHASE", amount: 9000, category: "milk" }), ctx({ categoryStats: { milk: { avgMinor: 30000, n: 20 } } }));
+    const o = validateDraft(d({ type: "PURCHASE", amount: 9000, category: "milk" }), ctx({ categoryStats: { groceries: { avgMinor: 30000, n: 20 } } }));
     expect(o.status === "confirm" && o.reason).toBe("unusual");
   });
   it("a repeat of a just-recorded entry asks", () => {

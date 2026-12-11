@@ -2,7 +2,7 @@ import "server-only";
 import { Prisma } from "@/generated/prisma/client";
 import { rawDb } from "../db";
 import { forBusiness, type TenantDb } from "../tenant-db";
-import { ITEM_BY_SLUG, aliasesOf, seedCategories, slugify } from "../catalog";
+import { CATEGORY_BY_SLUG, ITEM_BY_SLUG, aliasesOf, seedCategories, slugify } from "../catalog";
 import { encrypt, phoneHash } from "../crypto";
 import { normalize } from "../text";
 import type { Account, CategoryKind, InputMethod, PartyKind, PaymentMode, Role, TxnMeta, TxnType } from "../domain";
@@ -75,7 +75,10 @@ export async function ensureCategory(db: Tx, slug: string): Promise<{ id: string
   const d = db as AnyDb;
   const found = await d.category.findFirst({ where: { slug } });
   if (found) return found;
-  const item = ITEM_BY_SLUG.get(slug);
+  // An item slug (milk) belongs to its broad category (groceries): never create a category per item.
+  const itemGroup = ITEM_BY_SLUG.get(slug)?.group;
+  if (itemGroup && itemGroup !== slug) return ensureCategory(db, itemGroup);
+  const item = CATEGORY_BY_SLUG.get(slug);
   if (!item) throw new Error(`Unknown category ${slug}`);
   return d.category.create({ data: { businessId: "", slug: item.slug, name: item.names.en, kind: item.kind, aliases: aliasesOf(item) } });
 }
@@ -199,7 +202,7 @@ export async function replaceTransaction(db: AnyDb, id: string, next: Resolved, 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Reading
 
-export type Filters = { from?: DateStr; to?: DateStr; types?: TxnType[]; categorySlug?: string | null; partyId?: string | null; minMinor?: number | null; maxMinor?: number | null };
+export type Filters = { from?: DateStr; to?: DateStr; types?: TxnType[]; categorySlug?: string | null; item?: string | null; partyId?: string | null; minMinor?: number | null; maxMinor?: number | null };
 
 /** Live entries only: reversed originals and their cancelling mirror entries are both left out, so they can never be counted. */
 export async function loadRows(db: AnyDb, f: Filters = {}): Promise<TxnRow[]> {
@@ -209,6 +212,7 @@ export async function loadRows(db: AnyDb, f: Filters = {}): Promise<TxnRow[]> {
       ...(f.from || f.to ? { txnDate: { ...(f.from ? { gte: asDate(f.from) } : {}), ...(f.to ? { lte: asDate(f.to) } : {}) } } : {}),
       ...(f.types ? { type: { in: f.types } } : {}),
       ...(f.categorySlug ? { category: { slug: f.categorySlug } } : {}),
+      ...(f.item ? { description: { equals: f.item, mode: "insensitive" as const } } : {}),
       ...(f.partyId ? { partyId: f.partyId } : {}),
       ...(f.minMinor != null || f.maxMinor != null ? { amountMinor: { ...(f.minMinor != null ? { gte: f.minMinor } : {}), ...(f.maxMinor != null ? { lte: f.maxMinor } : {}) } } : {}),
     },
@@ -292,6 +296,7 @@ export async function findTargets(db: AnyDb, t: Target, parties: PartyInfo[], li
   const where: Prisma.TransactionWhereInput = { ...base };
   if (t.date) where.txnDate = asDate(t.date);
   if (t.category) where.category = { slug: t.category };
+  if (t.item) where.description = { equals: t.item, mode: "insensitive" };
   if (t.type) where.type = t.type;
   if (t.amount) where.amountMinor = Math.round(t.amount * 100);
   if (t.party) {

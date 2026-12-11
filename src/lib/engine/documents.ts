@@ -10,6 +10,7 @@ import type { OutMsg } from "./respond";
 import { yesNoButtons } from "./respond";
 import type { Resolved } from "./validate";
 import { findCategory, normalizeType } from "./validate";
+import { groupOfWords } from "../catalog";
 import type { TenantDb } from "../tenant-db";
 import type { BizContext } from "./context";
 import type { Actor } from "./ledger";
@@ -44,7 +45,14 @@ export async function receiveDocument(c: Ctx, media: { bytes: Buffer; mime: stri
     if (dup) return [{ text: t(lang, "doc.dup", { date: r.date ? shortDate(r.date) : "-", amt: formatINR(rupeesToMinor(r.total)) }) }];
   }
 
-  const guess = findCategory([caption, ...r.items.map((i) => i.name)].filter(Boolean).join(" "), c.ctx.cats);
+  // Each line item is an item word; its category is the group it belongs to. The bill goes under the group most of its lines belong to.
+  const votes = new Map<string, number>();
+  for (const w of [caption, ...r.items.map((i) => i.name)].filter(Boolean) as string[]) {
+    const g = groupOfWords(w)?.group;
+    if (g) votes.set(g, (votes.get(g) ?? 0) + 1);
+  }
+  const top = [...votes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  const guess = (top ? findCategory(top, c.ctx.cats) : null) ?? findCategory([caption, ...r.items.map((i) => i.name)].filter(Boolean).join(" "), c.ctx.cats);
   // This app tracks expenses for now: every bill photo is an expense, whatever the reader thinks it is. Stock-type items are purchases, the rest running costs.
   const type = normalizeType(guess?.kind === "OPERATING" ? "EXPENSE" : "PURCHASE", guess?.kind ?? null);
   const date = r.date && r.date <= c.today ? r.date : c.today;

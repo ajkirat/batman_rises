@@ -1,6 +1,6 @@
 // Deterministic interpreter. It understands the common ways shopkeepers write in the five languages and, just as importantly,
 // refuses to guess: anything it cannot settle is marked ambiguous and the engine asks. The LLM interpreter produces the same shape.
-import { ITEMS, aliasesOf } from "../catalog";
+import { CATEGORIES, ITEMS, ITEM_BY_SLUG, aliasesOf } from "../catalog";
 import { CUES, cueIn, findPeriod, yesNo } from "../lang/cues";
 import { detectLanguage } from "../lang/detect";
 import { addDays, isValidDate, type DateStr } from "../dates";
@@ -9,7 +9,7 @@ import { fold, normalize, stems, tokens } from "../text";
 import { LANGS, type Lang, type TxnType } from "../domain";
 import { blankDraft, emptyInterpretation, type Draft, type Interpretation, type NluContext, type QuerySpec, type Target } from "./schema";
 
-type CatRef = { slug: string; kind: "INCOME" | "STOCK" | "OPERATING" };
+type CatRef = { slug: string; kind: "INCOME" | "STOCK" | "OPERATING"; item?: string };
 
 const STOP = new Set(
   fold("a an the of for on in at to from by with i my me we our is was were am are be been it this that these those today yesterday tomorrow now and also only just some something worth total amount rupees rupee rs inr rupaye rupaiye rupay rupayi roopa roopayi roopayude roopaykku roopakku ka ki ke ko ne se mein me men par pe hai hain tha thi hua hui hue ge ku kke inda alli ni na lo ayyindi aaythu aytu ayitu undayi undu ide idhe aanu hogide ho gaya gayi gaye kiya kiye kar kara maadi madi chesanu cheythu aagide aagi ivattu ivala innu aaj kal ninne ninna innale anna akka sir bhaiya bhai madam chetta chechi garu amma appa boss out away spend please pls").split(/\s+/)
@@ -35,6 +35,8 @@ export function findDate(text: string, today: DateStr): DateStr | null {
 }
 
 type Index = { alias: string; ref: CatRef }[];
+const itemOfRef = (r: CatRef): string | null => (r.item ? ITEM_BY_SLUG.get(r.item)?.names.en ?? null : null);
+
 function buildCatIndex(ctx: NluContext): Map<string, CatRef> {
   const idx = new Map<string, CatRef>();
   const add = (alias: string, ref: CatRef) => {
@@ -47,7 +49,10 @@ function buildCatIndex(ctx: NluContext): Map<string, CatRef> {
     for (const a of c.aliases) add(a, c);
   }
   // Standard vocabulary the business has not used yet (milk in a garage) still resolves; the ledger creates the category on first use.
-  for (const it of ITEMS) for (const a of aliasesOf(it)) add(a, { slug: it.slug, kind: it.kind });
+  // Items resolve to the category (group) they belong to, remembering which item was said: "milk" is the item, Groceries its category.
+  const kindOf = new Map(CATEGORIES.map((c) => [c.slug, c.kind]));
+  for (const it of ITEMS) for (const a of aliasesOf(it)) add(a, { slug: it.group, kind: kindOf.get(it.group) ?? it.kind, item: it.slug });
+  for (const c of CATEGORIES) for (const a of aliasesOf(c)) add(a, { slug: c.slug, kind: c.kind });
   return idx;
 }
 
@@ -88,7 +93,7 @@ function matchParty(folded: string[], raw: string[], ctx: NluContext): { name: s
   }
   return null;
 }
-const ITEM_WORDS = new Set(ITEMS.flatMap((it) => aliasesOf(it).flatMap((a) => normalize(a).split(" ").map(fold))));
+const ITEM_WORDS = new Set([...ITEMS, ...CATEGORIES].flatMap((it) => aliasesOf(it).flatMap((a) => normalize(a).split(" ").map(fold))));
 const cueAny = (w: string) => Object.values(CUES).some((s) => s.has(w));
 
 function pickAmount(found: FoundAmount[], normText: string): { amount: number | null; quantity: number | null; ambiguous: boolean } {
@@ -255,7 +260,10 @@ function parseClause(clause: string, ctx: NluContext, idx: Map<string, CatRef>, 
   // Leftover words describe it, so unknown items are never lost.
   const used = new Set<number>([...(cat?.used ?? []), ...(party?.used ?? [])]);
   const rest = raw.filter((w, i) => !used.has(i) && !STOP.has(folded[i]) && !cueAny(folded[i]) && !/^\d/.test(w) && !UNITS.has(w.toLowerCase()));
-  if (rest.length && !(party && !cat && rest.length === 0)) d.description = rest.join(" ").slice(0, 120) || null;
+  // What was said is the item; the category is its broad group. A known item is named in English (shown in the person's language later).
+  const itemName = cat?.ref.item ? ITEM_BY_SLUG.get(cat.ref.item)?.names.en ?? null : null;
+  if (itemName) d.description = itemName;
+  else if (rest.length && !(party && !cat && rest.length === 0)) d.description = rest.join(" ").slice(0, 120) || null;
   if (!cat && rest.length === 0 && d.type === null && !party) d.ambiguity = d.ambiguity ?? "type";
   d.confidence = amt.ambiguous || d.ambiguity ? Math.min(conf, 0.5) : conf;
   return d;
@@ -288,11 +296,17 @@ function interpretQuery(text: string, ctx: NluContext, idx: Map<string, CatRef>)
   const isQ = /\?\s*$/.test(text) || f.some((w) => QUESTION.includes(w)) || has(WORDS.list) || has(WORDS.compare) || has(WORDS.summary);
   if (!isQ) return null;
 
-  const base: QuerySpec = { metric: "summary", period: findPeriod(text), from: null, to: null, category: null, party: null, minAmount: null, maxAmount: null, breakdown: /\b(breakdown|detail|details|list|show)\b/.test(nt) || has(WORDS.list), limit: null };
+  const base: QuerySpec = { metric: "summary", period: findPeriod(text), from: null, to: null, category: null, item: null, party: null, minAmount: null, maxAmount: null, breakdown: /\b(breakdown|detail|details|list|show)\b/.test(nt) || has(WORDS.list), limit: null };
   const cat = matchCategory(rawF, idx);
   const party = matchParty(rawF, raw, ctx);
   const known = party?.known ? party : null;
-  if (cat && cat.ref.slug !== "sales" && cat.ref.slug !== "goods") base.category = cat.ref.slug;
+  // An item named ("milk") narrows to that item; a broad category named ("groceries") covers the whole group.
+  const itemOf = (c: { ref: CatRef } | null) => (c?.ref.item ? ITEM_BY_SLUG.get(c.ref.item)?.names.en ?? null : null);
+  if (cat && cat.ref.slug !== "sales") {
+    const it = itemOf(cat);
+    if (it) base.item = it;
+    else if (cat.ref.slug !== "goods") base.category = cat.ref.slug;
+  }
   if (known) base.party = known.name;
   const above = /(?:above|over|more than|greater than|zyada|jyada|se zyada|>\s*)\s*₹?\s*([\d,]+)/.exec(nt);
   const below = /(?:below|under|less than|kam|<\s*)\s*₹?\s*([\d,]+)/.exec(nt);
@@ -344,13 +358,14 @@ function interpretEdit(text: string, ctx: NluContext, idx: Map<string, CatRef>, 
   const cat = matchCategory(rawW.map((w) => fold(normalize(w))), idx);
   const target: Target = {
     which: !cat && !findDate(text, today) ? "last" : null,
-    category: cat && cat.ref.slug !== "sales" ? cat.ref.slug : null,
+    category: cat && cat.ref.slug !== "sales" && !cat.ref.item ? cat.ref.slug : null,
+    item: cat?.ref.item ? ITEM_BY_SLUG.get(cat.ref.item)?.names.en ?? null : null,
     party: null,
     date: findDate(text, today),
     amount: from,
     type: null,
   };
-  if (toks.includes("that") || toks.includes("last") || toks.includes("it")) target.which = target.category ? null : "last";
+  if (toks.includes("that") || toks.includes("last") || toks.includes("it")) target.which = target.category || target.item ? null : "last";
   const i = emptyInterpretation("edit");
   i.edit = { target, change: { amount: to, category: null, party: null, date: null, description: null } };
   return i;
@@ -401,7 +416,7 @@ export function interpretByRules(text: string, ctx: NluContext): Interpretation 
     const words = (rc[1].match(/[\p{L}\p{M}][\p{L}\p{M}\p{N}'.-]*/gu) ?? []).map((w) => fold(normalize(w)));
     const cat = matchCategory(words, idx);
     const i = emptyInterpretation("edit");
-    i.edit = { target: { which: "last", category: null, party: null, date: null, amount: null, type: null }, change: { amount: null, category: cat?.ref.slug ?? rc[1].trim(), party: null, date: null, description: null } };
+    i.edit = { target: { which: "last", category: null, item: null, party: null, date: null, amount: null, type: null }, change: { amount: null, category: cat?.ref.slug ?? rc[1].trim(), party: null, date: null, description: null } };
     return finish(i);
   }
   const edit = interpretEdit(text, ctx, idx, ctx.today);
@@ -411,7 +426,8 @@ export function interpretByRules(text: string, ctx: NluContext): Interpretation 
     const i = emptyInterpretation("undo");
     const rawW = text.match(/[\p{L}\p{M}][\p{L}\p{M}\p{N}'.-]*/gu) ?? [];
     const cat = matchCategory(rawW.map((w) => fold(normalize(w))), idx);
-    i.undo = { target: { which: cat ? null : "last", category: cat?.ref.slug ?? null, party: null, date: null, amount: findAmounts(text)[0]?.rupees ?? null, type: null } };
+    const undoItem = cat?.ref.item ? ITEM_BY_SLUG.get(cat.ref.item)?.names.en ?? null : null;
+    i.undo = { target: { which: cat ? null : "last", category: undoItem ? null : cat?.ref.slug ?? null, item: undoItem, party: null, date: null, amount: findAmounts(text)[0]?.rupees ?? null, type: null } };
     return finish(i);
   }
 
@@ -438,7 +454,7 @@ export function interpretByRules(text: string, ctx: NluContext): Interpretation 
     const info = cat ? ctx.categories.find((c) => c.slug === cat.ref.slug) : null;
     if (!cat || !info) return finish(emptyInterpretation("unknown"));
     const r = emptyInterpretation("record");
-    r.drafts = [{ ...blankDraft(), type: info.kind === "INCOME" ? "INCOME" : info.kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: info.slug, confidence: 0.8 }];
+    r.drafts = [{ ...blankDraft(), type: info.kind === "INCOME" ? "INCOME" : info.kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: info.slug, description: itemOfRef(cat.ref), confidence: 0.8 }];
     return finish(r);
   }
   const i = emptyInterpretation("record");

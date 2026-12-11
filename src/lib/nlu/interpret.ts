@@ -3,6 +3,7 @@ import { findAmounts } from "../money";
 import { interpretWithLlm, llmEnabled } from "./llm";
 import { interpretByRules } from "./rules";
 import { classifyItems } from "./classify";
+import { groupOfWords } from "../catalog";
 import { type Interpretation, type NluContext } from "./schema";
 
 /** Intents the rule parser settles by itself; the LLM is never needed (or trusted) for these. */
@@ -41,10 +42,25 @@ async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Int
   };
 }
 
+/** Keep item and category apart: a known item word is named in English and gets its broad group when the model left it blank. */
+function canonicalize(i: Interpretation): Interpretation {
+  const drafts = i.drafts.map((d) => {
+    const hit = d.description ? groupOfWords(d.description) : null;
+    if (!hit) return d;
+    return { ...d, description: hit.item.names.en, category: d.category ?? hit.group };
+  });
+  let query = i.query;
+  if (query?.item) {
+    const hit = groupOfWords(query.item);
+    query = hit ? { ...query, item: hit.item.names.en } : { ...query, item: null, category: query.category ?? null };
+  }
+  return { ...i, drafts, query };
+}
+
 export async function interpret(text: string, ctx: NluContext): Promise<Interpretation> {
   const rules = interpretByRules(text, ctx);
   if (RULE_ONLY.has(rules.intent) || !llmEnabled() || isClean(rules, text)) return defaultToExpense(rules, ctx);
   const llm = await interpretWithLlm(text, ctx);
   if (!llm) return defaultToExpense(rules, ctx); // offline or failing: the rule reading still protects the books by asking
-  return defaultToExpense({ ...llm, language: llm.language ?? rules.language }, ctx);
+  return defaultToExpense(canonicalize({ ...llm, language: llm.language ?? rules.language }), ctx);
 }

@@ -4,6 +4,8 @@ import type { CategoryKind, Lang } from "./domain";
 import { fold, normalize } from "./text";
 
 export type CatalogItem = { slug: string; kind: CategoryKind; names: Record<Lang, string>; aliases: string };
+/** An item is what a person actually says ("milk", "cups", "petrol"). It belongs to one category (a broad group): milk -> Groceries, cups -> Supplies. */
+export type Item = CatalogItem & { group: string };
 
 const I = (slug: string, kind: CategoryKind, en: string, hi: string, kn: string, te: string, ml: string, aliases: string): CatalogItem => ({
   slug,
@@ -12,7 +14,7 @@ const I = (slug: string, kind: CategoryKind, en: string, hi: string, kn: string,
   aliases,
 });
 
-export const ITEMS: CatalogItem[] = [
+const RAW: CatalogItem[] = [
   // ---- Stock and ingredients (bought to sell or to make what is sold) ----
   I("milk", "STOCK", "Milk", "दूध", "ಹಾಲು", "పాలు", "പാൽ", "milk doodh dudh haal haalu halu paal paalu palu paalinu"),
   I("sugar", "STOCK", "Sugar", "चीनी", "ಸಕ್ಕರೆ", "చక్కెర", "പഞ്ചസാര", "sugar chini cheeni sakkare sakkar chakkera panchadara pancadara panchasara panjasara shakkar"),
@@ -48,6 +50,9 @@ export const ITEMS: CatalogItem[] = [
   I("water_cans", "STOCK", "Water cans", "पानी के कैन", "ನೀರಿನ ಕ್ಯಾನ್", "వాటర్ క్యాన్", "വെള്ളം ക്യാൻ", "can cans jar jars bottle bottles water-can"),
   I("scrap_material", "STOCK", "Scrap bought", "कबाड़ खरीद", "ಗುಜರಿ ಖರೀದಿ", "తుక్కు కొనుగోలు", "ആക്രി വാങ്ങൽ", "scrap kabad kabadi gujari tukku aakri iron paper plastic metal"),
   I("goods", "STOCK", "Purchases", "खरीद (माल)", "ಖರೀದಿ (ಸರಕು)", "కొనుగోళ్లు (సరుకు)", "വാങ്ങൽ (സാധനം)", "goods stock saman samaan saaman maal sarku saraku sarakku sadhanam sadanam inventory"),
+  I("spices", "STOCK", "Spices", "मसाले", "ಮಸಾಲೆ", "మసాలాలు", "മസാല", "spice spices masala salt mirchi haldi jeera turmeric chilli masale"),
+  I("stationery", "OPERATING", "Stationery", "स्टेशनरी", "ಸ್ಟೇಷನರಿ", "స్టేషనరీ", "സ്റ്റേഷനറി", "stationery stationary pen pens paper register billbook bill-book notebook diary printer-paper marker stapler"),
+  I("tissue", "OPERATING", "Tissues and napkins", "टिशू / नैपकिन", "ಟಿಶ್ಯೂ / ನ್ಯಾಪ್ಕಿನ್", "టిష్యూ / న్యాప్కిన్", "ടിഷ്യൂ / നാപ്കിൻ", "tissue tissues napkin napkins paper-napkin gloves"),
   // ---- Running costs ----
   I("petrol", "OPERATING", "Petrol and fuel", "पेट्रोल", "ಪೆಟ್ರೋಲ್", "పెట్రోల్", "പെട്രോൾ", "petrol diesel fuel petroleum"),
   I("transport", "OPERATING", "Transport", "भाड़ा / ट्रांसपोर्ट", "ಸಾಗಣೆ", "రవాణా", "ഗതാഗതം", "transport transportation freight bhada bhaada auto tempo vahan delivery loading ravana ravaana vandi"),
@@ -81,11 +86,60 @@ export const ITEMS: CatalogItem[] = [
   I("other_income", "INCOME", "Other income", "अन्य आय", "ಇತರ ಆದಾಯ", "ఇతర ఆదాయం", "മറ്റ് വരുമാനം", "other-income misc-income"),
 ];
 
+// ---- Categories: a short list of broad groups, which is what budgets, reports and "change category" work with ----
+const raw = new Map(RAW.map((i) => [i.slug, i]));
+const G = (slug: string, kind: CategoryKind, en: string, hi: string, kn: string, te: string, ml: string, extraAliases = ""): CatalogItem =>
+  I(slug, kind, en, hi, kn, te, ml, `${raw.get(slug)?.aliases ?? ""} ${extraAliases}`.trim());
+
+export const GROUPS: CatalogItem[] = [
+  G("groceries", "STOCK", "Groceries & Ingredients", "किराना और सामग्री", "ದಿನಸಿ ಮತ್ತು ಸಾಮಗ್ರಿ", "కిరాణా & సామగ్రి", "പലചരക്ക് & സാധനങ്ങൾ", "groceries grocery ingredients provisions"),
+  G("goods", "STOCK", "Stock & raw materials", "माल और कच्चा सामान", "ಸರಕು ಮತ್ತು ಕಚ್ಚಾ ವಸ್ತು", "సరుకు & ముడి సామగ్రి", "സാധനങ്ങളും അസംസ്കൃത വസ്തുക്കളും", "raw-material raw-materials"),
+  G("supplies", "OPERATING", "Supplies & Stationery", "सप्लाई और स्टेशनरी", "ಸಪ್ಲೈಸ್ ಮತ್ತು ಸ್ಟೇಷನರಿ", "సప్లైలు & స్టేషనరీ", "സപ്ലൈസ് & സ്റ്റേഷനറി", "supplies consumables office"),
+  G("fuel", "OPERATING", "Fuel & Gas", "ईंधन और गैस", "ಇಂಧನ ಮತ್ತು ಗ್ಯಾಸ್", "ఇంధనం & గ్యాస్", "ഇന്ധനവും ഗ്യാസും", "fuel-gas"),
+  G("transport", "OPERATING", "Transport", "भाड़ा / ट्रांसपोर्ट", "ಸಾಗಣೆ", "రవాణా", "ഗതാഗതം"),
+  G("rent", "OPERATING", "Rent", "किराया", "ಬಾಡಿಗೆ", "అద్దె", "വാടക"),
+  G("utilities", "OPERATING", "Utilities", "बिजली, पानी, फोन", "ವಿದ್ಯುತ್, ನೀರು, ಫೋನ್", "కరెంటు, నీరు, ఫోన్", "വൈദ്യുതി, വെള്ളം, ഫോൺ", "utilities utility bills"),
+  G("repairs", "OPERATING", "Repairs & Maintenance", "मरम्मत और रखरखाव", "ದುರಸ್ತಿ ಮತ್ತು ನಿರ್ವಹಣೆ", "మరమ్మతు & నిర్వహణ", "അറ്റകുറ്റപ്പണി & പരിപാലനം"),
+  G("labour", "OPERATING", "Labour", "मज़दूरी", "ಕೂಲಿ", "కూలి", "കൂലി"),
+  G("licence_tax", "OPERATING", "Licences & Taxes", "लाइसेंस / टैक्स", "ಪರವಾನಗಿ / ತೆರಿಗೆ", "లైసెన్స్ / పన్ను", "ലൈസൻസ് / നികുതി"),
+  G("other_expense", "OPERATING", "Other expenses", "अन्य खर्च", "ಇತರ ಖರ್ಚು", "ఇతర ఖర్చులు", "മറ്റ് ചെലവുകൾ"),
+];
+export const GROUP_SLUGS = new Set(GROUPS.map((g) => g.slug));
+
+// Which category each item belongs to. This is the single place that decides "milk is Groceries, cups are Supplies".
+const GROUP_OF: Record<string, string> = {
+  milk: "groceries", sugar: "groceries", tea_powder: "groceries", coffee_powder: "groceries", flour: "groceries", butter: "groceries", oil: "groceries", eggs: "groceries",
+  rice_dal: "groceries", vegetables: "groceries", fruits: "groceries", chicken: "groceries", mutton: "groceries", fish: "groceries", snacks: "groceries", bread_stock: "groceries", spices: "groceries",
+  flowers_jasmine: "goods", flowers_marigold: "goods", flowers_rose: "goods", flowers: "goods", paan_leaves: "goods", supari: "goods", tobacco: "goods", cold_drinks: "goods",
+  spare_parts: "goods", lubricants: "goods", water_cans: "goods", scrap_material: "goods",
+  cups: "supplies", packaging: "supplies", detergent: "supplies", cleaning: "supplies", stationery: "supplies", tissue: "supplies",
+  petrol: "fuel", gas: "fuel", electricity: "utilities", water_bill: "utilities", phone_internet: "utilities", tools: "repairs",
+};
+
+export const ITEMS: Item[] = RAW.filter((i) => GROUP_OF[i.slug]).map((i) => ({ ...i, group: GROUP_OF[i.slug] }));
 export const ITEM_BY_SLUG = new Map(ITEMS.map((i) => [i.slug, i]));
+/** Categories: the groups, plus the income lines (tea sales, repair charges...). */
+export const CATEGORIES: CatalogItem[] = [...GROUPS, ...RAW.filter((i) => i.kind === "INCOME")];
+export const CATEGORY_BY_SLUG = new Map(CATEGORIES.map((c) => [c.slug, c]));
 
 /** The name to show someone in their language. Custom categories keep the name they were given. */
 export function categoryLabel(slug: string, name: string, lang: Lang): string {
-  return ITEM_BY_SLUG.get(slug)?.names[lang] ?? name;
+  return CATEGORY_BY_SLUG.get(slug)?.names[lang] ?? ITEM_BY_SLUG.get(slug)?.names[lang] ?? name;
+}
+
+const ITEM_BY_NAME = new Map(ITEMS.map((i) => [normalize(i.names.en), i]));
+/** An item as the person should see it: "Milk" shown in their language; anything we do not know is shown as they said it. */
+export function itemLabel(description: string, lang: Lang): string {
+  return ITEM_BY_NAME.get(normalize(description))?.names[lang] ?? description;
+}
+
+/** The category (group) for something a person said, from the built-in item list; null if unknown. */
+export function groupOfWords(text: string): { group: string; item: Item } | null {
+  const words = normalize(text).split(" ").map(fold);
+  const keys = new Set(words);
+  for (let n = 2; n <= words.length; n++) for (let i = 0; i + n <= words.length; i++) keys.add(words.slice(i, i + n).join(" "));
+  for (const it of ITEMS) if (aliasesOf(it).some((a) => keys.has(foldKey(a)))) return { group: it.group, item: it };
+  return null;
 }
 
 export type BusinessType = { key: string; names: Record<Lang, string>; aliases: string; income: string[]; expenses: string[] };
@@ -134,13 +188,13 @@ export function aliasesOf(item: CatalogItem): string[] {
   return [...set];
 }
 
-/** The category rows a new business of this type starts with. */
+/** The category rows a new business of this type starts with: the broad expense groups, and the income lines that fit this kind of business. */
 export function seedCategories(typeKey: string): { slug: string; name: string; kind: CategoryKind; aliases: string[] }[] {
   const bt = BUSINESS_TYPE_BY_KEY.get(typeKey) ?? BUSINESS_TYPE_BY_KEY.get("other")!;
-  const slugs = [...new Set([...bt.income, ...bt.expenses, "other_income", "other_expense", "goods"])];
+  const slugs = [...new Set([...GROUPS.map((g) => g.slug), ...bt.income, "other_income"])];
   return slugs.flatMap((s) => {
-    const item = ITEM_BY_SLUG.get(s);
-    return item ? [{ slug: item.slug, name: item.names.en, kind: item.kind, aliases: aliasesOf(item) }] : [];
+    const c = CATEGORY_BY_SLUG.get(s);
+    return c ? [{ slug: c.slug, name: c.names.en, kind: c.kind, aliases: aliasesOf(c) }] : [];
   });
 }
 

@@ -1,5 +1,5 @@
 // Turns ledger facts into messages. Wording comes from the five-language templates; every number comes from deterministic maths.
-import { categoryLabel } from "../catalog";
+import { categoryLabel, itemLabel } from "../catalog";
 import { addDays, previousPeriod, resolvePeriod, shortDate, type DateStr, type Period } from "../dates";
 import type { Lang, TxnType } from "../domain";
 import { formatINR, pct } from "../money";
@@ -36,7 +36,9 @@ export function labelFor(x: LineItem, lang: Lang): string {
     case "PURCHASE":
     case "EXPENSE":
     case "CREDIT_RECEIVED": {
-      const base = generic && x.description ? cap(x.description) : cat ?? typeLabel;
+      // The item is what they said ("Milk"); its category is shown beside it ("Groceries") so a wrong guess is easy to spot and fix
+      const item = x.description ? cap(itemLabel(x.description, lang)) : null;
+      const base = item ? (cat && !generic && item.toLowerCase() !== cat.toLowerCase() ? `${item} (${cat})` : item) : cat ?? typeLabel;
       return base + (x.partyName && x.type !== "EXPENSE" ? ` · ${x.partyName}` : "");
     }
     case "EMPLOYEE_SALARY":
@@ -167,7 +169,8 @@ const rowLine = (r: TxnRow, lang: Lang) => `${shortDate(r.date)} · ${labelFor(r
 export async function runQuery(spec: QuerySpec, env: QueryEnv): Promise<OutMsg> {
   const { db, today, lang } = env;
   const cat = spec.category ? findCategory(spec.category, env.categories) : null;
-  const catLabel = cat ? categoryLabel(cat.slug, cat.name, lang) : null;
+  const item = spec.item ?? null; // a specific item (milk) narrows more than its category (groceries)
+  const catLabel = item ? itemLabel(item, lang) : cat ? categoryLabel(cat.slug, cat.name, lang) : null;
   const min = spec.minAmount != null ? Math.round(spec.minAmount * 100) : null;
   const max = spec.maxAmount != null ? Math.round(spec.maxAmount * 100) : null;
   const text = (s: string) => ({ text: s });
@@ -175,7 +178,7 @@ export async function runQuery(spec: QuerySpec, env: QueryEnv): Promise<OutMsg> 
   switch (spec.metric) {
     case "spend": {
       const p = periodFor(spec, today, "today")!;
-      const rows = (await loadRows(db, { from: p.from, to: p.to, categorySlug: cat?.slug ?? null })).filter((r) => spendOf(r) > 0);
+      const rows = (await loadRows(db, { from: p.from, to: p.to, categorySlug: item ? null : cat?.slug ?? null, item })).filter((r) => spendOf(r) > 0);
       const per = periodLabel(p, lang);
       if (!rows.length) return text(t(lang, "q.none", { per }));
       const total = rows.reduce((s, r) => s + spendOf(r), 0);
@@ -245,7 +248,7 @@ export async function runQuery(spec: QuerySpec, env: QueryEnv): Promise<OutMsg> 
     }
     case "list": {
       const p = periodFor(spec, today, "this_month")!;
-      const rows = (await loadRows(db, { from: p.from, to: p.to, categorySlug: cat?.slug ?? null, minMinor: min, maxMinor: max })).reverse();
+      const rows = (await loadRows(db, { from: p.from, to: p.to, categorySlug: item ? null : cat?.slug ?? null, item, minMinor: min, maxMinor: max })).reverse();
       const per = periodLabel(p, lang);
       if (!rows.length) return text(t(lang, "q.none", { per }));
       const shown = rows.slice(0, 15).map((r) => bullet(rowLine(r, lang)));
