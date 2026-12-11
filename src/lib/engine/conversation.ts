@@ -1,0 +1,573 @@
+import "server-only";
+// The channel-agnostic heart of the product. A message arrives (text, a voice transcript or a button tap) and replies leave.
+// WhatsApp, a future SMS/Telegram adapter or the tests all talk to this one function; nothing here knows about Meta.
+import { Prisma } from "@/generated/prisma/client";
+import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catalog";
+import { encrypt, hashPin, phoneHash, verifyPin } from "../crypto";
+import { rawDb } from "../db";
+import { todayIn, type DateStr } from "../dates";
+import { LANG_NAMES, type Lang, type TxnType } from "../domain";
+import { forBusiness, type TenantDb } from "../tenant-db";
+import { yesNo } from "../lang/cues";
+import { addressTerm, detectLanguage } from "../lang/detect";
+import { t, type MsgKey } from "../lang/messages";
+import { findAmounts, formatINR, rupeesToMinor } from "../money";
+import { interpret } from "../nlu/interpret";
+import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
+import { shortDate } from "../dates";
+import { normalize } from "../text";
+import {
+  addCustomCategory, balances, getLiveTxn, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
+  type Actor, type FoundTxn,
+} from "./ledger";
+import { receiveDocument, type DocPending } from "./documents";
+import { loadContext, recentTxns, validationCtx, type BizContext } from "./context";
+import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
+import { labelFor, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
+import { findCategory, findParty, normalizeType, validateDraft, type Question, type Resolved } from "./validate";
+
+export type Inbound = {
+  /** Sender's phone number, any format */
+  from: string;
+  /** Channel message id, used for idempotency */
+  messageId: string | null;
+  method: "TEXT" | "VOICE" | "IMAGE" | "DOCUMENT";
+  /** Typed text, or the transcript of a voice note */
+  text: string | null;
+  /** Id of the button or list row tapped, when the message is a tap */
+  buttonId?: string | null;
+  /** Profile name from the channel, used only to name a new owner */
+  name?: string | null;
+  /** Downloaded bytes of a photo / PDF (never stored on the message log) */
+  media?: { bytes: Buffer; mime: string } | null;
+};
+
+export type Deps = {
+  /** Returns a one-time dashboard sign-in URL for this member, or null when the dashboard is not configured */
+  dashboardUrl?: (m: { id: string; businessId: string }) => Promise<string | null>;
+  now?: Date;
+};
+
+type Member = NonNullable<Awaited<ReturnType<typeof findMember>>>;
+const findMember = (phone: string) => rawDb.member.findUnique({ where: { phoneHash: phoneHash(phone) }, include: { business: true } });
+
+const PENDING_MINUTES = 30;
+const PIN_TRIES = 5;
+const PIN_LOCK_MINUTES = 15;
+const OWNER_ONLY_TYPES = new Set<TxnType>(["OWNER_WITHDRAWAL", "OWNER_INVESTMENT", "LOAN_RECEIVED", "LOAN_REPAYMENT"]);
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pending-action payloads (stored as JSON; a person's answer may come minutes later, or from a different webhook worker)
+
+type Item = { draft: Draft; idx: number; skip: string[]; asked?: boolean };
+type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[] };
+type ClarifyP = Batch & { current: { item: Item; question: Question } };
+type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string } };
+type Change = NonNullable<Interpretation["edit"]>["change"];
+type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
+type ReverseP = { txnId: string; lang: Lang };
+type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
+type StepUpP = { action: "set_pin" } | { action: "edit"; txnId: string; next: Resolved } | { action: "undo"; txnId: string };
+
+type Env = {
+  db: TenantDb;
+  biz: Member["business"];
+  member: Member;
+  actor: Actor;
+  lang: Lang;
+  today: DateStr;
+  now: Date;
+  ctx: BizContext;
+  hints: boolean;
+  text: string | null;
+  deps: Deps;
+};
+
+const json = (v: unknown) => v as unknown as Prisma.InputJsonValue;
+const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutMsg[]> {
+  const now = deps.now ?? new Date();
+  let lang: Lang = "en";
+  try {
+    const member = await findMember(inb.from);
+    if (!member) return await onboard(inb, now);
+    if (!member.active) return [{ text: t("en", "unregistered") }];
+    const biz = member.business;
+    const db = forBusiness(biz.id);
+    const today = todayIn(biz.timezone, now);
+    const text = inb.text?.trim() || null;
+
+    const det = text ? detectLanguage(text) : null;
+    lang = ((biz.preferredLanguage as Lang | null) ?? det?.lang ?? (member.lastLanguage as Lang | null) ?? "en") as Lang;
+    const addr = text ? addressTerm(text) : null;
+    if ((det?.lang && det.lang !== member.lastLanguage) || (addr && addr !== member.address)) {
+      await db.member.update({ where: { id: member.id }, data: { ...(det?.lang ? { lastLanguage: det.lang } : {}), ...(addr ? { address: addr } : {}) } });
+      if (addr) member.address = addr;
+    }
+
+    const pending = await openPending(db, member.id, now);
+    const sensitive = pending?.kind === "STEP_UP";
+    await db.message.create({ data: { businessId: "", memberId: member.id, direction: "IN", waMessageId: inb.messageId, kind: inb.buttonId ? "button" : inb.method.toLowerCase(), language: det?.lang ?? null, textEnc: !sensitive && text ? encrypt(text) : null } });
+
+    const ctx = await loadContext(db, { today, businessType: biz.type });
+    const hints = (await db.message.count({ where: { direction: "OUT" } })) < 8;
+    const env: Env = { db, biz, member, actor: { id: member.id, name: member.name, channel: "whatsapp" }, lang, today, now, ctx, hints, text, deps };
+
+    let out: OutMsg[] | null = null;
+    if (pending) out = await answerPending(env, pending, inb);
+    else if (inb.buttonId) out = [{ text: t(lang, "stale") }];
+    if (out === null) out = await handleNew(env, inb);
+
+    if (inb.method === "VOICE" && text) out.unshift({ text: t(env.lang, "voice.heard", { text }) });
+    await logOut(db, member.id, out, env.lang);
+    return out;
+  } catch (e) {
+    console.error("handleMessage failed:", e);
+    return [{ text: t(lang, "error") }];
+  }
+}
+
+async function logOut(db: TenantDb, memberId: string, out: OutMsg[], lang: Lang) {
+  if (!out.length) return;
+  await db.message.createMany({ data: out.map((o) => ({ businessId: "", memberId, direction: "OUT", kind: "text", language: lang, textEnc: encrypt(o.text) })) });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Onboarding: a number we do not know is asked one question, then gets a business with the right categories.
+
+async function onboard(inb: Inbound, now: Date): Promise<OutMsg[]> {
+  const text = inb.text?.trim() ?? "";
+  const det = text ? detectLanguage(text) : null;
+  const lang = (det?.lang ?? "en") as Lang;
+  if (process.env.ALLOW_SIGNUP === "0") return [{ text: t(lang, "unregistered") }];
+  const hash = phoneHash(inb.from);
+  const sess = await rawDb.onboardingSession.findUnique({ where: { phoneHash: hash } });
+  if (!sess || sess.expiresAt < now || !text) {
+    await rawDb.onboardingSession.upsert({
+      where: { phoneHash: hash },
+      create: { phoneHash: hash, phoneEnc: encrypt(inb.from), step: "type", language: det?.lang ?? null, expiresAt: new Date(now.getTime() + 3_600_000) },
+      update: { step: "type", language: det?.lang ?? null, expiresAt: new Date(now.getTime() + 3_600_000) },
+    });
+    return [{ text: t((sess?.language as Lang | null) ?? lang, "onb.ask_type") }];
+  }
+  const type = guessBusinessType(text) ?? "other";
+  const useLang = (det?.lang ?? (sess.language as Lang | null) ?? "en") as Lang;
+  const bt = BUSINESS_TYPE_BY_KEY.get(type)!;
+  const { owner } = await createBusiness({ name: bt.names.en, type, language: null, ownerName: inb.name?.trim() || "Owner", ownerPhone: inb.from });
+  await rawDb.member.update({ where: { id: owner.id }, data: { lastLanguage: useLang } });
+  await rawDb.onboardingSession.delete({ where: { phoneHash: hash } }).catch(() => undefined);
+  return [{ text: t(useLang, "onb.done", { type: bt.names[useLang] }) }];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pending actions
+
+async function openPending(db: TenantDb, memberId: string, now: Date) {
+  const p = await db.pendingAction.findFirst({ where: { memberId, status: "OPEN" }, orderBy: { createdAt: "desc" } });
+  if (!p) return null;
+  if (p.expiresAt < now) {
+    await db.pendingAction.updateMany({ where: { memberId, status: "OPEN" }, data: { status: "EXPIRED" } });
+    return null;
+  }
+  return p;
+}
+
+async function createPending(env: Env, kind: "CONFIRM_DOCUMENT" | "CONFIRM_TXNS" | "CLARIFY" | "CONFIRM_EDIT" | "CONFIRM_REVERSAL" | "STEP_UP", payload: unknown): Promise<string> {
+  await env.db.pendingAction.updateMany({ where: { memberId: env.member.id, status: "OPEN" }, data: { status: "CANCELLED" } });
+  const p = await env.db.pendingAction.create({ data: { businessId: "", memberId: env.member.id, kind, payload: json(payload), expiresAt: new Date(env.now.getTime() + PENDING_MINUTES * 60_000) } });
+  return p.id;
+}
+
+/** Take the pending action exactly once, even if the same answer arrives twice. */
+async function claim(env: Env, id: string): Promise<boolean> {
+  const r = await env.db.pendingAction.updateMany({ where: { id, status: "OPEN" }, data: { status: "DONE" } });
+  return r.count === 1;
+}
+
+type Answer = { kind: "yes" } | { kind: "no" } | { kind: "option"; i: number } | { kind: "text"; text: string };
+
+function parseAnswer(inb: Inbound, pendingId: string): Answer | "stale" {
+  if (inb.buttonId) {
+    const [k, pid, i] = inb.buttonId.split(":");
+    if (pid !== pendingId) return "stale";
+    if (k === "y") return { kind: "yes" };
+    if (k === "n") return { kind: "no" };
+    if (k === "q" || k === "e") return { kind: "option", i: Number(i) };
+    return "stale";
+  }
+  const text = inb.text?.trim() ?? "";
+  const yn = yesNo(text);
+  if (yn) return { kind: yn };
+  if (/^\d$/.test(text) && Number(text) >= 1) return { kind: "option", i: Number(text) - 1 };
+  return { kind: "text", text };
+}
+
+/** Returns replies, or null when the message is not an answer and should be treated as something new. */
+async function answerPending(env: Env, p: { id: string; kind: string; payload: Prisma.JsonValue }, inb: Inbound): Promise<OutMsg[] | null> {
+  const a = parseAnswer(inb, p.id);
+  if (a === "stale") return [{ text: t(env.lang, "stale") }];
+  const payload = p.payload as never;
+  switch (p.kind) {
+    case "CLARIFY": return answerClarify(env, p.id, payload as ClarifyP, a, inb);
+    case "CONFIRM_TXNS": return answerConfirm(env, p.id, payload as ConfirmP, a);
+    case "CONFIRM_EDIT": return answerEditPick(env, p.id, payload as EditP, a);
+    case "CONFIRM_REVERSAL": return a.kind === "yes" || a.kind === "no" ? answerReversal(env, p.id, payload as ReverseP, a.kind) : null;
+    case "CONFIRM_DOCUMENT": return answerDocument(env, p.id, payload as DocPending, a);
+    case "STEP_UP": return answerStepUp(env, p.id, payload as StepUpP, a, inb);
+    default: return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Recording
+
+type Ready = { txn: Resolved; idx: number; asked: boolean };
+
+async function runBatch(env: Env, batch: Batch, ready: Ready[] = []): Promise<OutMsg[]> {
+  const out: OutMsg[] = [];
+  const vctx = validationCtx(env.ctx, { today: env.today, stepUpThresholdMinor: env.biz.stepUpThresholdMinor, text: batch.queue.length ? env.text : null, recent: await recentTxns(env.db), sourceMessageId: batch.msgId });
+  // answers to questions come from buttons or one-word replies: the amount check applies only to what was typed in the original message
+  if (batch.queue.some((i) => i.asked)) vctx.grounded = null;
+  const deny = () => out.push({ text: t(env.lang, "perm.denied") });
+  // Everything that is clear is saved now; items that need an answer wait, and are asked one at a time, in the order they were said.
+  const blocked: { item: Item; o: Exclude<ReturnType<typeof validateDraft>, { status: "ready" }> }[] = [];
+  while (batch.queue.length) {
+    const item = batch.queue.shift()!;
+    const o = validateDraft(item.draft, vctx, item.skip);
+    if (o.status !== "ask" && OWNER_ONLY_TYPES.has(o.txn.type) && !can(env.member.role, "owner_money")) { deny(); continue; }
+    if (o.status === "ready") ready.push({ txn: o.txn, idx: item.idx, asked: !!item.asked });
+    else blocked.push({ item, o });
+  }
+  out.push(...(await flush(env, batch, ready)));
+  if (!blocked.length) return out;
+  const { item, o } = blocked[0];
+  batch.queue = blocked.slice(1).map((b) => b.item);
+  if (o.status === "ask") {
+    const id = await createPending(env, "CLARIFY", { ...batch, current: { item: { ...item, draft: o.draft }, question: o.question } } satisfies ClarifyP);
+    out.push(renderQuestion(o.question, id, env.lang));
+  } else {
+    const id = await createPending(env, "CONFIRM_TXNS", { ...batch, current: { item, txn: o.txn, reason: o.reason } } satisfies ConfirmP);
+    const params: Record<string, string | number> = { ...o.params, line: shortLine({ ...o.txn, categoryName: env.ctx.cats.find((c) => c.slug === o.txn.categorySlug)?.name ?? null }, env.lang, env.today) };
+    if (typeof params.date === "string") params.date = shortDate(params.date);
+    if (o.reason === "unusual") params.cat = categoryLabel(String(o.params.cat), env.ctx.cats.find((c) => c.slug === o.params.cat)?.name ?? "", env.lang);
+    out.push({ text: t(env.lang, `confirm.${o.reason === "ungrounded" ? "checkamt" : o.reason}` as MsgKey, params), buttons: yesNoButtons(id, env.lang) });
+  }
+  return out;
+}
+
+async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> {
+  if (!ready.length) return [];
+  const saved: SavedItem[] = [];
+  for (const r of ready) {
+    const s = await recordTransaction(env.db, r.txn, env.actor, {
+      language: batch.lang, method: batch.method, confirmation: r.asked ? "USER_CONFIRMED" : "AUTO", sourceMessageId: batch.msgId, sourceIndex: r.idx,
+    });
+    saved.push({ ...r.txn, seq: s.seq, categoryName: env.ctx.cats.find((c) => c.slug === r.txn.categorySlug)?.name ?? null });
+  }
+  const dates = saved.map((s) => s.date).sort();
+  const dayRows = await loadRows(env.db, { from: dates[0], to: dates[dates.length - 1] });
+  return [{ text: renderRecorded(saved, dayRows, { lang: env.lang, addr: env.member.address, today: env.today, showHints: env.hints }) }];
+}
+
+async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: Inbound): Promise<OutMsg[] | null> {
+  const { item, question } = p.current;
+  const lang = p.lang;
+  let patch: Partial<Draft> | null = null;
+  let skip: string[] = [];
+  if (a.kind === "no") {
+    if (!(await claim(env, id))) return [{ text: t(lang, "stale") }];
+    return [{ text: t(lang, "cancelled") }, ...(await runBatch(env, p))];
+  }
+  if (question.options.length) {
+    let o = a.kind === "option" ? question.options[a.i] : undefined;
+    if (!o && a.kind === "text") { const w = normalize(a.text); o = question.options.find((x) => normalize(x.rawLabel ?? t(lang, x.label)) === w); }
+    if (a.kind === "yes") return [{ text: t(lang, "still_waiting") }];
+    if (!o) return a.kind === "option" ? [{ text: t(lang, "still_waiting") }] : null;
+    patch = o.patch; skip = o.skip ?? [];
+  } else if (a.kind === "text") {
+    if (question.kind === "amount") {
+      const amt = findAmounts(a.text)[0];
+      if (!amt) return null;
+      patch = { amount: amt.rupees };
+    } else if (question.kind === "party") {
+      const name = a.text.replace(/\s+/g, " ").trim();
+      if (!name || name.length > 40 || /\d/.test(name) || name.split(" ").length > 4) return null;
+      patch = { party: name };
+    } else return null;
+  } else return [{ text: t(lang, "still_waiting") }];
+  if (!(await claim(env, id))) return [{ text: t(lang, "stale") }];
+  const merged = { ...item.draft, ...patch };
+  // the person has just answered a question about this item, so the reading is no longer a guess
+  const next: Item = { ...item, draft: { ...merged, confidence: Math.max(merged.confidence, 0.9) }, skip: [...item.skip, ...skip], asked: true };
+  env.text = inb.text ?? null;
+  return runBatch(env, { ...p, queue: [next, ...p.queue] });
+}
+
+async function answerConfirm(env: Env, id: string, p: ConfirmP, a: Answer): Promise<OutMsg[] | null> {
+  if (a.kind === "text" || a.kind === "option") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
+  if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+  const { item, txn } = p.current;
+  if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }, ...(await runBatch(env, p))];
+  return runBatch(env, p, [{ txn, idx: item.idx, asked: true }]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+async function answerDocument(env: Env, id: string, p: DocPending, a: Answer): Promise<OutMsg[] | null> {
+  if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
+  if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+  if (a.kind === "no") {
+    await env.db.document.update({ where: { id: p.documentId }, data: { status: "DISCARDED" } });
+    return [{ text: t(p.lang, "cancelled") }];
+  }
+  const s = await recordTransaction(env.db, p.txn, env.actor, { language: p.lang, method: "IMAGE", confirmation: "USER_CONFIRMED", documentId: p.documentId, sourceMessageId: `doc:${p.documentId}`, sourceIndex: 0 });
+  await env.db.document.update({ where: { id: p.documentId }, data: { status: "CONFIRMED" } });
+  void s;
+  return [{ text: t(p.lang, "doc.saved", { amt: formatINR(p.txn.amountMinor) }) }];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Editing and undoing: reverse + replace, never overwrite. Large or old changes also need the PIN.
+
+async function askStepUp(env: Env, action: StepUpP): Promise<OutMsg[]> {
+  const m = env.member;
+  if (!m.pinHash) return [{ text: t(env.lang, "pin.need") }];
+  if (m.pinLockedUntil && m.pinLockedUntil > env.now) return [{ text: t(env.lang, "pin.locked") }];
+  await createPending(env, "STEP_UP", action);
+  return [{ text: t(env.lang, "pin.ask") }];
+}
+
+const gateFor = (env: Env, f: { amountMinor: number; createdAt: Date }, extraMinor = 0) =>
+  needsStepUp({ amountMinor: Math.max(f.amountMinor, extraMinor), ageHours: (env.now.getTime() - f.createdAt.getTime()) / 3_600_000, thresholdMinor: env.biz.stepUpThresholdMinor });
+
+const toLine = (env: Env, x: { type: TxnType; categorySlug: string | null; categoryName: string | null; partyName: string | null; description: string | null; amountMinor: number; date: string; meta?: { refundFrom?: string } }) => shortLine(x, env.lang, env.today);
+
+async function startEdit(env: Env, target: Target, change: Change): Promise<OutMsg[]> {
+  if (!can(env.member.role, "edit")) return [{ text: t(env.lang, "perm.denied") }];
+  const found = await findTargets(env.db, target, env.ctx.parties);
+  if (!found.length) return [{ text: t(env.lang, "edit.notfound") }];
+  if (found.length > 1) return pickFrom(env, found, "edit", change);
+  return confirmEdit(env, found[0], change);
+}
+
+async function pickFrom(env: Env, found: FoundTxn[], mode: "edit" | "undo", change: Change | null): Promise<OutMsg[]> {
+  const id = await createPending(env, "CONFIRM_EDIT", { mode, candidates: found.map((f) => f.id), change, lang: env.lang } satisfies EditP);
+  return [{
+    text: t(env.lang, "edit.which", { n: found.length }),
+    list: { button: t(env.lang, "btn.choose"), rows: found.slice(0, 10).map((f, i) => ({ id: `e:${id}:${i}`, title: Array.from(toLine(env, f)).slice(0, 24).join(""), description: `#${f.seq} · ${shortDate(f.date)}` })) },
+  }];
+}
+
+function applyChange(env: Env, f: FoundTxn, c: Change): { next: Resolved; old: string; new: string } | "same" | null {
+  const next: Resolved = {
+    type: f.type, amountMinor: f.amountMinor, categorySlug: f.categorySlug, description: f.description, date: f.date, time: null, paymentMode: f.paymentMode,
+    partyId: f.partyId, partyName: f.partyName, partyKind: null, meta: f.meta, confidence: 1, notes: null,
+  };
+  let old = "", nw = "", changed = false;
+  if (c.amount) {
+    const m = rupeesToMinor(c.amount);
+    if (m !== f.amountMinor) { next.amountMinor = m; old = formatINR(f.amountMinor); nw = formatINR(m); changed = true; }
+  }
+  if (c.category) {
+    const cat = findCategory(c.category, env.ctx.cats);
+    if (!cat) return null;
+    if (cat.slug !== f.categorySlug) {
+      next.categorySlug = cat.slug; next.type = normalizeType(f.type, cat.kind);
+      old = old || categoryLabel(f.categorySlug ?? "", f.categoryName ?? "", env.lang); nw = nw || categoryLabel(cat.slug, cat.name, env.lang); changed = true;
+    }
+  }
+  if (c.party) {
+    const fp = findParty(c.party, env.ctx.parties);
+    if (!fp.party) return null;
+    if (fp.party.id !== f.partyId) { next.partyId = fp.party.id; next.partyName = fp.party.name; old = old || (f.partyName ?? "-"); nw = nw || fp.party.name; changed = true; }
+  }
+  if (c.date) {
+    if (c.date > env.today) return null;
+    if (c.date !== f.date) { next.date = c.date; old = old || shortDate(f.date); nw = nw || shortDate(c.date); changed = true; }
+  }
+  if (c.description && c.description !== f.description) { next.description = c.description; old = old || (f.description ?? "-"); nw = nw || c.description; changed = true; }
+  return changed ? { next, old, new: nw } : "same";
+}
+
+async function confirmEdit(env: Env, f: FoundTxn, change: Change): Promise<OutMsg[]> {
+  const r = applyChange(env, f, change);
+  if (r === null) return [{ text: t(env.lang, "edit.notfound") }];
+  if (r === "same") return [{ text: t(env.lang, "edit.same", { amt: formatINR(f.amountMinor) }) }];
+  const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: [f.id], change, lang: env.lang, txnId: f.id, next: r.next, confirm: true });
+  return [{ text: t(env.lang, "edit.confirm", { what: labelFor(f, env.lang), old: r.old, new: r.new }), buttons: yesNoButtons(id, env.lang) }];
+}
+
+async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved }, a: Answer): Promise<OutMsg[] | null> {
+  // Step 2: the person has seen "Change milk: ₹500 → ₹450?" and says yes or no
+  if (p.confirm && p.txnId && p.next) {
+    if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
+    if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+    if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }];
+    const f = await getLiveTxn(env.db, p.txnId);
+    if (!f) return [{ text: t(p.lang, "stale") }];
+    return gateFor(env, f, p.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: f.id, next: p.next }) : execEdit(env, f.id, p.next);
+  }
+  // Step 1: picking one of several matches
+  if (a.kind !== "option") return a.kind === "text" ? null : [{ text: t(p.lang, "still_waiting") }];
+  const txnId = p.candidates[a.i];
+  if (!txnId) return [{ text: t(p.lang, "still_waiting") }];
+  if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+  const found = await getLiveTxn(env.db, txnId);
+  if (!found) return [{ text: t(p.lang, "stale") }];
+  return p.mode === "undo" ? confirmUndo(env, found) : confirmEdit(env, found, p.change!);
+}
+
+async function execEdit(env: Env, txnId: string, next: Resolved): Promise<OutMsg[]> {
+  try {
+    await replaceTransaction(env.db, txnId, next, env.actor, { language: env.lang, method: "TEXT", confirmation: "USER_CONFIRMED" });
+  } catch (e) {
+    if (e instanceof LedgerError) return [{ text: t(env.lang, "stale") }];
+    throw e;
+  }
+  return [{ text: t(env.lang, "edit.done", { line: toLine(env, { ...next, categoryName: env.ctx.cats.find((c) => c.slug === next.categorySlug)?.name ?? null }) }) }];
+}
+
+async function startUndo(env: Env, target: Target | null): Promise<OutMsg[]> {
+  const found = await findTargets(env.db, target ?? { which: "last", category: null, party: null, date: null, amount: null, type: null }, env.ctx.parties);
+  if (!found.length) return [{ text: t(env.lang, "undo.none") }];
+  if (found.length > 1) return pickFrom(env, found, "undo", null);
+  return confirmUndo(env, found[0]);
+}
+
+async function confirmUndo(env: Env, f: FoundTxn): Promise<OutMsg[]> {
+  const mine = f.createdById === env.member.id;
+  if (!can(env.member.role, mine ? "reverse.own" : "reverse.any")) return [{ text: t(env.lang, "perm.denied") }];
+  const id = await createPending(env, "CONFIRM_REVERSAL", { txnId: f.id, lang: env.lang } satisfies ReverseP);
+  return [{ text: t(env.lang, "undo.confirm", { line: toLine(env, f) }), buttons: yesNoButtons(id, env.lang) }];
+}
+
+async function answerReversal(env: Env, id: string, p: ReverseP, a: "yes" | "no"): Promise<OutMsg[]> {
+  if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+  if (a === "no") return [{ text: t(p.lang, "cancelled") }];
+  const f = await getLiveTxn(env.db, p.txnId);
+  if (!f) return [{ text: t(p.lang, "stale") }];
+  return gateFor(env, f) ? askStepUp(env, { action: "undo", txnId: f.id }) : execUndo(env, f.id);
+}
+
+async function execUndo(env: Env, txnId: string): Promise<OutMsg[]> {
+  const f = await getLiveTxn(env.db, txnId);
+  try {
+    await reverseTransaction(env.db, txnId, env.actor);
+  } catch (e) {
+    if (e instanceof LedgerError) return [{ text: t(env.lang, "stale") }];
+    throw e;
+  }
+  return [{ text: t(env.lang, "undo.done", { line: f ? toLine(env, f) : "" }) }];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// PIN: attempts are counted per member and locked out, so a stolen phone cannot guess its way into old records.
+
+async function answerStepUp(env: Env, id: string, p: StepUpP, a: Answer, inb: Inbound): Promise<OutMsg[] | null> {
+  const text = (inb.text ?? "").trim();
+  if (a.kind === "no") { await claim(env, id); return [{ text: t(env.lang, "cancelled") }]; }
+  if (p.action === "set_pin") {
+    if (!(await claim(env, id))) return [{ text: t(env.lang, "stale") }];
+    if (!/^\d{4}$/.test(text)) return [{ text: t(env.lang, "pin.bad_format") }];
+    await env.db.member.update({ where: { id: env.member.id }, data: { pinHash: hashPin(text), pinFailures: 0, pinLockedUntil: null } });
+    await audit(env.db, env.actor, "member.pin_set", "Member", env.member.id, null, null);
+    return [{ text: t(env.lang, "pin.set_done") }];
+  }
+  if (!/^\d{4}$/.test(text)) return null;
+  const m = env.member;
+  if (m.pinLockedUntil && m.pinLockedUntil > env.now) return [{ text: t(env.lang, "pin.locked") }];
+  if (!verifyPin(text, m.pinHash)) {
+    const failures = m.pinFailures + 1;
+    const lock = failures >= PIN_TRIES;
+    await env.db.member.update({ where: { id: m.id }, data: { pinFailures: lock ? 0 : failures, pinLockedUntil: lock ? new Date(env.now.getTime() + PIN_LOCK_MINUTES * 60_000) : null } });
+    await audit(env.db, env.actor, lock ? "member.pin_locked" : "member.pin_failed", "Member", m.id, null, null);
+    if (lock) { await claim(env, id); return [{ text: t(env.lang, "pin.locked") }]; }
+    return [{ text: t(env.lang, "pin.wrong", { n: PIN_TRIES - failures }) }];
+  }
+  if (!(await claim(env, id))) return [{ text: t(env.lang, "stale") }];
+  await env.db.member.update({ where: { id: m.id }, data: { pinFailures: 0, pinLockedUntil: null } });
+  await audit(env.db, env.actor, "member.pin_ok", "Member", m.id, null, { action: p.action });
+  return p.action === "edit" ? execEdit(env, p.txnId, p.next) : execUndo(env, p.txnId);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A fresh message
+
+async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
+  if (inb.method === "IMAGE" || inb.method === "DOCUMENT") {
+    if (!can(env.member.role, "record")) return [{ text: t(env.lang, "perm.denied") }];
+    if (!inb.media) return [{ text: t(env.lang, "doc.unreadable") }];
+    return receiveDocument({ db: env.db, ctx: env.ctx, lang: env.lang, today: env.today, actor: env.actor, createPending: (p) => createPending(env, "CONFIRM_DOCUMENT", p) }, inb.media, env.text);
+  }
+  const text = env.text;
+  if (!text) return [{ text: t(env.lang, "unknown") }];
+  const i = await interpret(text, env.ctx.nlu);
+  if (!env.biz.preferredLanguage && i.language && !detectLanguage(text).lang) env.lang = i.language;
+  const lang = env.lang;
+  const role = env.member.role;
+
+  switch (i.intent) {
+    case "greeting": return [{ text: t(lang, "greet", { addr: env.member.address ? `, ${capitalize(env.member.address)}` : "" }) }];
+    case "help": return [{ text: t(lang, "help") }];
+    case "yes": case "no": return [{ text: t(lang, "unknown") }];
+    case "unknown": return [{ text: t(lang, "unknown") }];
+
+    case "record": {
+      if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
+      if (!i.drafts.length) return [{ text: t(lang, "unknown") }];
+      const queue: Item[] = i.drafts.map((draft, idx) => ({ draft, idx, skip: [] }));
+      return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue });
+    }
+
+    case "query": {
+      if (!i.query) return [{ text: t(lang, "q.unclear") }];
+      if (!can(role, "query.full") && (i.query.period !== "today" || QUERY_NEEDS_FULL.has(i.query.metric))) return [{ text: t(lang, "perm.denied") }];
+      return [await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats })];
+    }
+
+    case "edit": return i.edit ? startEdit(env, i.edit.target, i.edit.change) : [{ text: t(lang, "edit.notfound") }];
+    case "undo": return startUndo(env, i.undo?.target ?? null);
+
+    case "cash_count": {
+      if (!can(role, "record") || i.cashCount === null) return [{ text: t(lang, "unknown") }];
+      const counted = rupeesToMinor(i.cashCount);
+      const expected = (await balances(env.db)).cashMinor;
+      await env.db.cashCount.create({ data: { businessId: "", memberId: env.member.id, countedMinor: counted, expectedMinor: expected } });
+      const diff = counted - expected;
+      const key: MsgKey = diff === 0 ? "cash.match" : diff < 0 ? "cash.short" : "cash.over";
+      return [{ text: `${t(lang, key, { counted: formatINR(counted), expected: formatINR(expected), diff: formatINR(Math.abs(diff)) })}\n${t(lang, "cash.saved")}` }];
+    }
+
+    case "set_language": {
+      if (!can(role, "settings") || !i.setLanguage) return [{ text: t(lang, "perm.denied") }];
+      const v = i.setLanguage === "auto" ? null : i.setLanguage;
+      await env.db.business.update({ where: { id: "" }, data: { preferredLanguage: v } });
+      await audit(env.db, env.actor, "business.language", "Business", env.biz.id, { from: env.biz.preferredLanguage }, { to: v });
+      const nl: Lang = v ?? lang;
+      return [{ text: v ? t(nl, "lang.set", { lang: LANG_NAMES[nl] }) : t(lang, "lang.auto") }];
+    }
+
+    case "add_category": {
+      if (!can(role, "settings") || !i.addCategory) return [{ text: t(lang, "perm.denied") }];
+      const r = await addCustomCategory(env.db, { name: i.addCategory.name, kind: i.addCategory.kind, parentName: i.addCategory.parent }, env.actor);
+      return [{ text: t(lang, r.created ? "cat.added" : "cat.exists", { name: r.name }) }];
+    }
+
+    case "set_pin": {
+      if (!can(role, "settings")) return [{ text: t(lang, "perm.denied") }];
+      if (env.member.pinHash) return [{ text: t(lang, "pin.exists") }];
+      await createPending(env, "STEP_UP", { action: "set_pin" } satisfies StepUpP);
+      return [{ text: t(lang, "pin.set_ask") }];
+    }
+
+    case "dashboard": case "export": {
+      if (i.intent === "export" && !can(role, "export")) return [{ text: t(lang, "perm.denied") }];
+      const url = await env.deps.dashboardUrl?.({ id: env.member.id, businessId: env.biz.id });
+      if (!url) return [{ text: t(lang, "dash.off") }];
+      return [{ text: t(lang, i.intent === "export" ? "export.link" : "dash.link", { url }) }];
+    }
+  }
+}
+

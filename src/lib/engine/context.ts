@@ -1,0 +1,44 @@
+import "server-only";
+import { dateStr, categoryStats, loadParties } from "./ledger";
+import type { CatInfo, PartyInfo, Resolved, ValidationCtx } from "./validate";
+import type { NluContext } from "../nlu/schema";
+import { amountsIn } from "../money";
+import { addDays, type DateStr } from "../dates";
+import type { TenantDb } from "../tenant-db";
+
+export type BizContext = { cats: CatInfo[]; parties: PartyInfo[]; stats: Awaited<ReturnType<typeof categoryStats>>; nlu: NluContext };
+
+/** Everything the interpreter and validator need to know about one business. Loaded fresh per message; small for the businesses we serve. */
+export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string }): Promise<BizContext> {
+  const [catRows, parties, stats] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), categoryStats(db, o.today)]);
+  const cats: CatInfo[] = catRows.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases }));
+  return {
+    cats, parties, stats,
+    nlu: {
+      today: o.today, businessType: o.businessType,
+      parties: parties.map((p) => ({ name: p.name, kind: p.kind, aliases: p.aliases })),
+      categories: cats.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases })),
+    },
+  };
+}
+
+type Recent = { type: string; amountMinor: number; date: string; categorySlug: string | null; partyId: string | null; sourceMessageId: string | null };
+
+/** Transactions saved in the last few minutes, so "same thing recorded twice" can be spotted synchronously by the validator. */
+export async function recentTxns(db: TenantDb, minutes = 10): Promise<Recent[]> {
+  const rows = await db.transaction.findMany({
+    where: { status: "CONFIRMED", reversesId: null, createdAt: { gte: new Date(Date.now() - minutes * 60_000) } },
+    select: { type: true, amountMinor: true, txnDate: true, partyId: true, sourceMessageId: true, category: { select: { slug: true } } },
+  });
+  return rows.map((r) => ({ type: r.type, amountMinor: r.amountMinor, date: dateStr(r.txnDate), categorySlug: r.category?.slug ?? null, partyId: r.partyId, sourceMessageId: r.sourceMessageId }));
+}
+
+export function validationCtx(c: BizContext, o: { today: DateStr; stepUpThresholdMinor: number; text: string | null; recent: Recent[]; sourceMessageId: string | null }): ValidationCtx {
+  return {
+    today: o.today, parties: c.parties, categories: c.cats, categoryStats: c.stats, stepUpThresholdMinor: o.stepUpThresholdMinor,
+    grounded: o.text === null ? null : amountsIn(o.text),
+    isDuplicate: (r: Resolved) =>
+      o.recent.some((x) => x.type === r.type && x.amountMinor === r.amountMinor && x.date === r.date && x.categorySlug === r.categorySlug && x.partyId === r.partyId && (!o.sourceMessageId || x.sourceMessageId !== o.sourceMessageId)),
+  };
+}
+export { addDays };

@@ -1,0 +1,89 @@
+# Namma Paisa
+
+Bookkeeping for small Indian businesses, done in WhatsApp. A shopkeeper types or says what happened, in Hindi, English, Kannada, Telugu or Malayalam (native script or Roman, mixed freely), and Namma Paisa keeps a proper double-entry ledger, answers questions about it, and shows it on a web dashboard.
+
+> Anna, ivattu 2500 sales aaythu, 600 milk, 200 sugar, 150 petrol kharchu.
+>
+> Recorded, Anna! Sales ₹2,500 · Milk ₹600 · Sugar ₹200 · Petrol ₹150 · Total expenses ₹950 · Net difference ₹1,550 (an estimate, not profit)
+
+## How it is built
+
+```
+WhatsApp ──► channels/whatsapp.ts ─┐                     (the only code that knows about Meta)
+ voice  ──► voice/stt.ts           ├─► engine/conversation.ts  handleMessage(Inbound) → OutMsg[]
+ photo  ──► vision/receipt.ts      ┘        │
+                                            ├─ nlu/       message → Interpretation   (rules parser; Claude for messy text)
+                                            ├─ engine/validate.ts   decides: record / confirm / ask   (pure, no AI)
+                                            ├─ engine/ledger.ts     postings, reversal, audit         (Postgres)
+                                            └─ engine/respond.ts    numbers → replies in 5 languages  (templates, no AI)
+Dashboard (Next.js) reads the same ledger through the same tenant-scoped client.
+```
+
+The rules that matter:
+
+* **The AI never writes to the books and never writes a reply.** It only turns a message into a structured `Interpretation`. A deterministic validator then decides whether it is ready, needs a yes/no, or needs a question. Every number in every reply comes from SQL/integer maths; wording comes from fixed five-language templates.
+* **It asks instead of guessing.** "Paid Ramesh 3000" asks whether that is a supplier payment, an advance or a salary. A payment against nothing owed asks. An amount that does not appear in what the person typed is confirmed, never saved silently. Low confidence, future/very old dates, unusual amounts and probable duplicates are all confirmed first.
+* **Clear items are saved immediately**, even if another item in the same message needs an answer.
+* **Corrections are reversal + replacement.** Nothing is overwritten or deleted. "No, that was 450 not 500" shows the change, asks, then writes a reversing entry and the corrected one, linked. Large or old changes also need a PIN (5 tries, then 15 minutes locked).
+* **Money is integer paise.** Every confirmed transaction has balanced postings (CASH, BANK, RECEIVABLE, PAYABLE, EMPLOYEE_ADVANCE, LOAN, OWNER_EQUITY, SALES, SALES_RETURNS, PURCHASES, OPERATING_EXPENSE, SALARY, WASTAGE). Postgres enforces it: a deferred trigger rejects unbalanced entries, postings are immutable, the audit log is append-only.
+* **Honest reporting.** The headline figure is "Net difference (an estimate)". It is never called profit, and reports say when data looks incomplete (for example spending but no sales).
+
+### Accounting semantics
+
+| You say | Recorded as | Affects results? |
+|---|---|---|
+| sold 2000 (cash / UPI) | Dr Cash or Bank, Cr Sales | sales |
+| milk 300 | Dr Purchases, Cr Cash | spending (stock) |
+| petrol 150, rent 3000 | Dr Operating expense, Cr Cash | spending |
+| gave Ramesh 1500 on credit | Dr Receivable, Cr Sales | sales (money not yet in hand) |
+| Ramesh paid 500 | Dr Cash, Cr Receivable | no (settlement) |
+| bought stock on credit from Kumar | Dr Purchases, Cr Payable | spending |
+| paid Kumar 2000 | Dr Payable, Cr Cash | no (settlement) |
+| took 2000 for home | Dr Owner equity, Cr Cash | no (not an expense) |
+| loan received / repaid | Cash ↔ Loan | no |
+| advance to employee | Dr Employee advance, Cr Cash | no until it is salary |
+| bank ↔ cash transfer | Cash ↔ Bank | no |
+| spoiled stock | Dr Wastage, Cr Purchases | shown as loss, profit-neutral |
+
+### Security
+
+* **Tenant isolation:** every query goes through `forBusiness(id)`, a Prisma extension that forces `businessId` on reads and writes and throws `TenantViolation` on any attempt to touch another tenant's row. The raw client is used only for pre-tenant work (webhook dedupe, phone lookup, sign-in).
+* **Encryption:** phone numbers and message text are AES-256-GCM encrypted at rest; lookup uses an HMAC of the number. Message text is purged after 90 days (`/api/cron/maintenance`). PINs are scrypt-hashed. PIN replies are never logged.
+* **Webhook:** `x-hub-signature-256` is checked in constant time over the raw body, before parsing; with no app secret configured every request is refused. Message ids are claimed once in `WebhookEvent`, so Meta's retries cannot double-record (the ledger is also idempotent per message line). 40 messages/minute per sender.
+* **Roles:** OWNER, MANAGER, ACCOUNTANT, STAFF (`engine/permissions.ts`). Staff can record and see today only; owner-money entries are owner-only; reversing someone else's entry needs manager+.
+* **Not phone-only:** large/old changes need the PIN; dashboard sign-in needs a one-time WhatsApp code or link (single-use, 10 min, rate-limited; link GET shows a button so link previewers cannot burn it); sessions are re-checked against the database on every request.
+* **Your data:** the owner can download everything as JSON or delete the business from Settings. Deletion cascades through the ledger via the only path the database allows and leaves a `DeletionLog` row with no business data.
+* Export files neutralise spreadsheet-formula text in names and notes.
+
+## Running it
+
+```bash
+npm install
+cp .env.example .env            # fill in DATABASE_URL and AUTH_SECRET at least
+npm run db:migrate              # applies prisma/migrations (includes the integrity triggers)
+npm run db:seed                 # optional demo shop with a few days of entries
+npm run dev
+```
+
+Without any API keys it still works: the rule-based interpreter handles all five languages for the common phrases, and replies are templates. Add `ANTHROPIC_API_KEY` for messier sentences and bill photos, `SARVAM_API_KEY` for voice notes, and the `WHATSAPP_*` values to connect a number.
+
+**WhatsApp setup:** in Meta's developer console set the webhook to `https://<your-host>/api/whatsapp/webhook` with your verify token, and subscribe to `messages`. Schedule these (Authorization: `Bearer $CRON_SECRET`): `/api/cron/summaries?kind=DAILY` (evening), `WEEKLY`, `MONTHLY`, and `/api/cron/maintenance` daily. Summaries are sent once per period even if the job runs twice.
+
+### Tests
+
+```bash
+createdb namma_test && DATABASE_URL=postgresql://localhost/namma_test npx prisma migrate deploy
+TEST_DATABASE_URL=postgresql://localhost/namma_test npm test
+```
+
+Database tests use real Postgres (the integrity triggers and tenant isolation are the point). They skip, with a notice, if no database is reachable. `npm run lint` type-checks.
+
+## What is verified, and what is not
+
+Verified by automated tests against a real database: the five-language rule parser on the spec's example phrases, validation and clarification rules, balanced postings for all 16 transaction types, reversal/replacement history, DB-level immutability, tenant isolation, the conversation flows (multi-item messages, questions, corrections, undo, PIN lockout, duplicate detection, voice-off, roles, onboarding), webhook signature/dedupe/parsing, sign-in link/OTP rules, cron idempotency, retention, export, account deletion. `next build` passes and the dashboard, sign-in, webhook and exports were exercised on a running server.
+
+**Not verified against live services:** the WhatsApp Cloud API send path, Sarvam speech-to-text, and Claude (message interpretation and bill reading) were exercised only against stubs of their documented request/response shapes. Check model names (`SARVAM_STT_MODEL`, `ANTHROPIC_MODEL`) and Meta message-template rules (messages outside WhatsApp's 24-hour window need approved templates, which scheduled summaries will need) with real credentials before launch. The native-script reply templates (Hindi, Kannada, Telugu, Malayalam) were written without a native-speaker review: have one read them.
+
+## Not built yet
+
+Inventory tracking, multiple branches and supplier reconciliation (phase 3); approved WhatsApp template messages for out-of-window summaries; a UI for editing categories on the web (add by chat works: "add category Packaging"); charts beyond the daily bars and ranked lists.

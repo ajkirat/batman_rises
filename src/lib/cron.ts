@@ -1,0 +1,63 @@
+import "server-only";
+import { timingSafeEqual } from "node:crypto";
+import { Prisma } from "@/generated/prisma/client";
+import { addDays, todayIn, startOfWeek } from "./dates";
+import { decrypt } from "./crypto";
+import { rawDb } from "./db";
+import { buildSummary } from "./engine/respond";
+import { loadRows } from "./engine/ledger";
+import { forBusiness } from "./tenant-db";
+import type { Lang } from "./domain";
+import type { OutMsg } from "./engine/respond";
+
+export function cronAuthorized(req: Request, secret = process.env.CRON_SECRET): boolean {
+  const h = req.headers.get("authorization") ?? "";
+  if (!secret || !h.startsWith("Bearer ")) return false;
+  const a = Buffer.from(h.slice(7)), b = Buffer.from(secret);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+type Kind = "DAILY" | "WEEKLY" | "MONTHLY";
+const isoWeek = (d: string) => { const t = new Date(`${startOfWeek(d)}T00:00:00Z`); t.setUTCDate(t.getUTCDate() + 3); const y = t.getUTCFullYear(); const j = new Date(Date.UTC(y, 0, 4)); return `${y}-W${String(1 + Math.round((t.getTime() - j.getTime()) / 604_800_000 + ((j.getUTCDay() + 6) % 7 - 3) / 7)).padStart(2, "0")}`; };
+export const periodKey = (kind: Kind, today: string) => (kind === "DAILY" ? today : kind === "WEEKLY" ? isoWeek(today) : addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7));
+
+/** Send each business's summary to its owner(s), at most once per period no matter how often the job fires or retries. */
+export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[]) => Promise<void>, now = new Date()): Promise<{ sent: number; skipped: number }> {
+  let sent = 0, skipped = 0;
+  const businesses = await rawDb.business.findMany({ select: { id: true, timezone: true, preferredLanguage: true, members: { where: { role: "OWNER", active: true }, select: { phoneEnc: true, lastLanguage: true } } } });
+  for (const b of businesses) {
+    const today = todayIn(b.timezone, now);
+    const key = periodKey(kind, today);
+    try {
+      await rawDb.scheduledSend.create({ data: { businessId: b.id, kind, periodKey: key } });
+    } catch (e) {
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") { skipped++; continue; }
+      throw e;
+    }
+    const db = forBusiness(b.id);
+    // Quiet businesses are not nagged: a daily message only when something was recorded today
+    if (kind === "DAILY" && !(await loadRows(db, { from: today, to: today })).length) { skipped++; continue; }
+    for (const o of b.members) {
+      const phone = decrypt(o.phoneEnc);
+      if (!phone) continue;
+      const lang = ((b.preferredLanguage ?? o.lastLanguage) as Lang | null) ?? "en";
+      try { await send(phone, [{ text: await buildSummary(db, kind, today, lang) }]); sent++; }
+      catch (e) { console.error("summary send failed:", (e as Error).message); await rawDb.scheduledSend.deleteMany({ where: { businessId: b.id, kind, periodKey: key } }); }
+    }
+  }
+  return { sent, skipped };
+}
+
+/** Housekeeping: message text is kept 90 days, and expired codes, counters and webhook records are dropped. */
+export async function maintenance(now = new Date()) {
+  const days = (n: number) => new Date(now.getTime() - n * 86_400_000);
+  const [messages, codes, buckets, hooks, pending] = await Promise.all([
+    rawDb.message.deleteMany({ where: { createdAt: { lt: days(90) } } }),
+    rawDb.loginCode.deleteMany({ where: { expiresAt: { lt: days(1) } } }),
+    rawDb.rateBucket.deleteMany({ where: { resetAt: { lt: now } } }),
+    rawDb.webhookEvent.deleteMany({ where: { receivedAt: { lt: days(30) } } }),
+    rawDb.pendingAction.deleteMany({ where: { createdAt: { lt: days(7) } } }),
+  ]);
+  await rawDb.onboardingSession.deleteMany({ where: { expiresAt: { lt: now } } });
+  return { messages: messages.count, codes: codes.count, buckets: buckets.count, webhooks: hooks.count, pending: pending.count };
+}

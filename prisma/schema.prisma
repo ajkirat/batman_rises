@@ -1,0 +1,414 @@
+// Namma Paisa data model.
+//
+// Money is stored as integer paise (1 rupee = 100). No floats, ever.
+// Every tenant table carries businessId; all application access goes through the tenant-scoped client in src/lib/tenant-db.ts.
+// Every confirmed transaction owns balanced double-entry postings (Posting rows). Nothing financial is ever deleted:
+// a correction is a reversal plus a new transaction, and AuditLog is append-only (enforced by a database trigger).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  ACCOUNTANT
+  STAFF
+}
+
+enum TxnType {
+  INCOME
+  EXPENSE
+  PURCHASE
+  SUPPLIER_PAYMENT
+  CUSTOMER_PAYMENT
+  CREDIT_GIVEN
+  CREDIT_RECEIVED
+  LOAN_RECEIVED
+  LOAN_REPAYMENT
+  OWNER_WITHDRAWAL
+  OWNER_INVESTMENT
+  EMPLOYEE_SALARY
+  EMPLOYEE_ADVANCE
+  REFUND
+  TRANSFER
+  WASTAGE
+}
+
+enum TxnStatus {
+  CONFIRMED
+  REVERSED
+}
+
+enum PaymentMode {
+  CASH
+  UPI
+  BANK
+  CARD
+  CREDIT
+}
+
+enum InputMethod {
+  TEXT
+  VOICE
+  IMAGE
+  DOCUMENT
+  DASHBOARD
+}
+
+enum Confirmation {
+  AUTO
+  USER_CONFIRMED
+  DASHBOARD
+}
+
+enum Account {
+  CASH
+  BANK
+  RECEIVABLE
+  PAYABLE
+  EMPLOYEE_ADVANCE
+  LOAN
+  OWNER_EQUITY
+  SALES
+  SALES_RETURNS
+  PURCHASES
+  OPERATING_EXPENSE
+  SALARY
+  WASTAGE
+}
+
+enum CategoryKind {
+  INCOME
+  STOCK
+  OPERATING
+}
+
+enum PartyKind {
+  SUPPLIER
+  CUSTOMER
+  EMPLOYEE
+  LENDER
+  OTHER
+}
+
+enum PendingKind {
+  CONFIRM_TXNS
+  CLARIFY
+  CONFIRM_EDIT
+  CONFIRM_REVERSAL
+  CONFIRM_DOCUMENT
+  STEP_UP
+  CONFIRM_CATEGORY
+}
+
+enum PendingStatus {
+  OPEN
+  DONE
+  CANCELLED
+  EXPIRED
+}
+
+enum DocStatus {
+  EXTRACTED
+  CONFIRMED
+  DISCARDED
+}
+
+model Business {
+  id                  String   @id @default(cuid())
+  name                String
+  type                String // key from src/lib/business-types.ts, e.g. "tea_shop"
+  city                String?
+  location            String?
+  // null means "follow the language of each message"
+  preferredLanguage   String?
+  currency            String   @default("INR")
+  timezone            String   @default("Asia/Kolkata")
+  openingCashMinor    Int      @default(0)
+  openingBankMinor    Int      @default(0)
+  // Above this amount a reversal, edit or owner withdrawal needs the PIN as well as the phone.
+  stepUpThresholdMinor Int     @default(1000000)
+  txnCounter          Int      @default(0)
+  settings            Json     @default("{}")
+  createdAt           DateTime @default(now())
+
+  members     Member[]
+  categories  Category[]
+  parties     Party[]
+  txns        Transaction[]
+  postings    Posting[]
+  documents   Document[]
+  pending     PendingAction[]
+  messages    Message[]
+  audit       AuditLog[]
+  sends       ScheduledSend[]
+  cashCounts  CashCount[]
+}
+
+model Member {
+  id              String    @id @default(cuid())
+  businessId      String
+  business        Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  role            Role
+  name            String
+  // The WhatsApp number is stored encrypted; phoneHash (HMAC) is what we look it up by. One number belongs to one business.
+  phoneHash       String    @unique
+  phoneEnc        String
+  pinHash         String?
+  pinFailures     Int       @default(0)
+  pinLockedUntil  DateTime?
+  lastLanguage    String?
+  address         String? // how they like to be addressed: "anna", "bhaiya", "sir"
+  active          Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+
+  @@index([businessId])
+}
+
+model LoginCode {
+  id         String   @id @default(cuid())
+  memberId   String
+  kind       String // OTP or LINK
+  codeHash   String   @unique
+  expiresAt  DateTime
+  usedAt     DateTime?
+  attempts   Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([memberId])
+}
+
+model RateBucket {
+  key       String   @id
+  count     Int
+  resetAt   DateTime
+}
+
+model Category {
+  id          String       @id @default(cuid())
+  businessId  String
+  business    Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  slug        String
+  name        String
+  kind        CategoryKind
+  parentId    String?
+  parent      Category?    @relation("Sub", fields: [parentId], references: [id])
+  children    Category[]   @relation("Sub")
+  // Words people use for it in any of the five languages, lower-case.
+  aliases     String[]     @default([])
+  isCustom    Boolean      @default(false)
+  archived    Boolean      @default(false)
+  createdAt   DateTime     @default(now())
+  txns        Transaction[]
+
+  @@unique([businessId, slug])
+  @@index([businessId])
+}
+
+model Party {
+  id                 String    @id @default(cuid())
+  businessId         String
+  business           Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  kind               PartyKind
+  name               String
+  nameKey            String // lower-case, no spaces: what we match on
+  aliases            String[]  @default([])
+  phoneEnc           String?
+  monthlySalaryMinor Int?
+  notes              String?
+  createdAt          DateTime  @default(now())
+  txns               Transaction[]
+
+  @@unique([businessId, kind, nameKey])
+  @@index([businessId])
+}
+
+model Transaction {
+  id              String       @id @default(cuid())
+  businessId      String
+  business        Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  // Friendly running number inside the business: "#142"
+  seq             Int
+  type            TxnType
+  status          TxnStatus    @default(CONFIRMED)
+  amountMinor     Int
+  currency        String       @default("INR")
+  categoryId      String?
+  category        Category?    @relation(fields: [categoryId], references: [id])
+  description     String?
+  txnDate         DateTime     @db.Date
+  txnTime         String? // HH:MM, local time
+  paymentMode     PaymentMode  @default(CASH)
+  partyId         String?
+  party           Party?       @relation(fields: [partyId], references: [id])
+  // The name exactly as the person said it, kept even when we matched it to a Party
+  counterpartyName String?
+  location        String?
+  notes           String?
+  inputLanguage   String?
+  inputMethod     InputMethod  @default(TEXT)
+  confidence      Float        @default(1)
+  confirmation    Confirmation @default(AUTO)
+  // Type specific details: transfer direction, refund direction, quantity and unit, tax, etc.
+  meta            Json         @default("{}")
+  sourceMessageId String?
+  sourceIndex     Int          @default(0)
+  documentId      String?
+  document        Document?    @relation(fields: [documentId], references: [id])
+  // A reversal points at the transaction it cancels; a replacement points at the one it replaced.
+  reversesId      String?      @unique
+  reverses        Transaction? @relation("Reversal", fields: [reversesId], references: [id])
+  reversedBy      Transaction? @relation("Reversal")
+  supersedesId    String?
+  createdById     String?
+  createdAt       DateTime     @default(now())
+  reversedAt      DateTime?
+  postings        Posting[]
+
+  @@unique([businessId, seq])
+  // The same WhatsApp message can never create the same line twice, even if Meta delivers it twice.
+  @@unique([businessId, sourceMessageId, sourceIndex])
+  @@index([businessId, txnDate])
+  @@index([businessId, type, txnDate])
+  @@index([businessId, partyId])
+}
+
+model Posting {
+  id            String      @id @default(cuid())
+  businessId    String
+  business      Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  account       Account
+  debitMinor    Int         @default(0)
+  creditMinor   Int         @default(0)
+  partyId       String?
+  txnDate       DateTime    @db.Date
+
+  @@index([businessId, account, txnDate])
+  @@index([businessId, partyId])
+  @@index([transactionId])
+}
+
+model Document {
+  id           String       @id @default(cuid())
+  businessId   String
+  business     Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  sha256       String
+  mime         String
+  sizeBytes    Int
+  data         Bytes
+  // Merchant | date | total: catches the same bill photographed twice
+  fingerprint  String?
+  extracted    Json?
+  status       DocStatus    @default(EXTRACTED)
+  waMediaId    String?
+  createdAt    DateTime     @default(now())
+  txns         Transaction[]
+
+  @@unique([businessId, sha256])
+  @@index([businessId, fingerprint])
+}
+
+model PendingAction {
+  id           String        @id @default(cuid())
+  businessId   String
+  business     Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  memberId     String
+  kind         PendingKind
+  status       PendingStatus @default(OPEN)
+  payload      Json
+  expiresAt    DateTime
+  createdAt    DateTime      @default(now())
+
+  @@index([businessId, memberId, status])
+}
+
+model Message {
+  id           String   @id @default(cuid())
+  businessId   String
+  business     Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  memberId     String?
+  direction    String // IN or OUT
+  waMessageId  String?
+  kind         String
+  language     String?
+  // Message text is encrypted at rest and purged after 90 days
+  textEnc      String?
+  createdAt    DateTime @default(now())
+
+  @@index([businessId, createdAt])
+}
+
+model WebhookEvent {
+  waMessageId String   @id
+  status      String // PROCESSING, DONE, FAILED
+  attempts    Int      @default(1)
+  receivedAt  DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  actorId     String?
+  actorName   String?
+  channel     String // whatsapp, dashboard, system
+  action      String
+  entityType  String
+  entityId    String?
+  before      Json?
+  after       Json?
+  at          DateTime @default(now())
+
+  @@index([businessId, at])
+  @@index([businessId, entityType, entityId])
+}
+
+model ScheduledSend {
+  id          String   @id @default(cuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  kind        String // DAILY, WEEKLY, MONTHLY
+  periodKey   String // 2026-12-11, 2026-W50, 2026-12
+  sentAt      DateTime @default(now())
+
+  @@unique([businessId, kind, periodKey])
+}
+
+// Written when a business deletes its account. Holds no business data, only the fact and the time.
+model DeletionLog {
+  id         String   @id @default(cuid())
+  businessId String
+  deletedAt  DateTime @default(now())
+}
+
+// "How much cash is in the drawer?" The owner counts it, we compare it with what the books say. The difference is shown, never silently booked.
+model CashCount {
+  id            String   @id @default(cuid())
+  businessId    String
+  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  memberId      String?
+  countedMinor  Int
+  expectedMinor Int
+  at            DateTime @default(now())
+
+  @@index([businessId, at])
+}
+
+// A new owner who messages the number for the first time. Two questions and they are set up.
+model OnboardingSession {
+  phoneHash String   @id
+  phoneEnc  String
+  step      String
+  language  String?
+  profile   String?
+  expiresAt DateTime
+}

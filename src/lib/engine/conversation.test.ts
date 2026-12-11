@@ -1,0 +1,184 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { dbUp, newBusiness } from "@/test/helpers";
+import { handleMessage, type Inbound } from "./conversation";
+import { balances, loadRows } from "./ledger";
+import { summarize } from "./analytics";
+import { addMember } from "./ledger";
+import { rawDb } from "../db";
+import type { OutMsg } from "./respond";
+
+const up = await dbUp();
+let mid = 0;
+const send = (phone: string, text: string, o: Partial<Inbound> = {}) => handleMessage({ from: phone, messageId: `m${Date.now()}-${++mid}`, method: "TEXT", text, ...o });
+const tap = (phone: string, id: string) => handleMessage({ from: phone, messageId: `m${Date.now()}-${++mid}`, method: "TEXT", text: null, buttonId: id });
+const all = (r: OutMsg[]) => r.map((x) => x.text).join("\n");
+const firstButton = (r: OutMsg[], i = 0) => (r.find((x) => x.buttons)?.buttons ?? r.find((x) => x.list)?.list?.rows)![i].id;
+
+describe.skipIf(!up)("conversation (real Postgres, fake channel)", () => {
+  it("the spec example: five items in mixed Kannada/English, one reply, correct totals", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "Anna, ivattu 2500 sales aaythu, 600 milk, 200 sugar, 150 petrol kharchu.");
+    const text = all(r);
+    expect(text).toContain("₹2,500");
+    expect(text).toContain("₹950");
+    expect(text).toContain("₹1,550");
+    expect(text.toLowerCase()).not.toContain("profit:");
+    const s = summarize(await loadRows(db));
+    expect([s.sales, s.totalSpend]).toEqual([250000, 95000]);
+    expect((await balances(db)).cashMinor).toBe(155000);
+  });
+
+  it("asks instead of guessing: 'paid Ramesh 3000' becomes a question, and nothing is saved until answered", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "paid Ramesh 3000");
+    expect(r[0].buttons ?? r[0].list).toBeTruthy();
+    expect(await db.transaction.count()).toBe(0);
+    // "supplier payment" with no money owed: second question, offered as a purchase paid in cash
+    const r2 = await tap(phone, firstButton(r, 0));
+    expect(await db.transaction.count()).toBe(0);
+    expect(r2[0].buttons?.length).toBeGreaterThan(1);
+    await tap(phone, firstButton(r2, 0));
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("a ready item is saved even while another item in the same message waits for an answer", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk 300, paid Ramesh 3000");
+    expect(await db.transaction.count()).toBe(1);
+    expect(all(r)).toContain("₹300");
+    expect(r[r.length - 1].buttons ?? r[r.length - 1].list).toBeTruthy();
+  });
+
+  it("clear items are saved even when the unclear one is said first", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "paid Ramesh 3000, sold 900");
+    expect(await db.transaction.count()).toBe(1);
+    expect(all(r)).toContain("₹900");
+  });
+
+  it("corrects an entry by reversal + replacement, after confirmation", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 500");
+    const r = await send(phone, "no, that was 450 not 500");
+    expect(r[0].buttons).toBeTruthy();
+    expect(summarize(await loadRows(db)).totalSpend).toBe(50000); // not changed yet
+    const done = await tap(phone, firstButton(r, 0));
+    expect(all(done)).toContain("₹450");
+    expect(summarize(await loadRows(db)).totalSpend).toBe(45000);
+    expect(await db.transaction.count({ where: { status: "REVERSED" } })).toBe(1); // history kept
+  });
+
+  it("undo asks first, then reverses", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "sugar 200");
+    const r = await send(phone, "undo");
+    const done = await tap(phone, firstButton(r, 0));
+    expect(all(done)).toContain("Cancelled");
+    expect(summarize(await loadRows(db)).totalSpend).toBe(0);
+    expect(all(await send(phone, "undo"))).toBeTruthy();
+  });
+
+  it("answers a financial query from the ledger", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300, petrol 150");
+    expect(all(await send(phone, "how much did I spend today?"))).toContain("₹450");
+  });
+
+  it("replies in Hindi script when written to in Hindi (Roman or Devanagari)", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    const r = all(await send(phone, "आज 2000 की बिक्री हुई"));
+    expect(r).toMatch(/[ऀ-ॿ]/);
+    expect(r).toContain("₹2,000");
+  });
+
+  it("flags the same entry sent twice a moment apart, and does not double-record a replayed message", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const same = { messageId: "wamid.SAME" };
+    await send(phone, "milk 300", same);
+    await send(phone, "milk 300", same);
+    expect(await db.transaction.count()).toBe(1);
+    const r = await send(phone, "milk 300");
+    expect(all(r).toLowerCase()).toContain("again");
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("an amount that is not in the message is never saved without asking", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk");
+    expect(await db.transaction.count()).toBe(0);
+    expect(r[0].text).toBeTruthy();
+    await send(phone, "320");
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("a PIN is needed to cancel an old entry; wrong PINs count down and lock", async () => {
+    const { phone, db, business } = await newBusiness("tea_shop");
+    await send(phone, "set pin");
+    await send(phone, "4321");
+    await send(phone, "milk 300");
+    // age the entry past the step-up window
+    await rawDb.$executeRaw`select set_config('namma.allow_destructive','on',true)`;
+    await db.transaction.updateMany({ data: { createdAt: new Date(Date.now() - 3 * 86_400_000) } });
+    const r = await send(phone, "undo");
+    const ask = await tap(phone, firstButton(r, 0));
+    expect(all(ask).toLowerCase()).toContain("pin");
+    expect(all(await send(phone, "1111"))).toMatch(/4 tries|4 /);
+    expect(await db.transaction.count({ where: { status: "REVERSED" } })).toBe(0);
+    const ok = await send(phone, "4321");
+    expect(all(ok)).toContain("Cancelled");
+    expect(await db.transaction.count({ where: { status: "REVERSED" } })).toBe(1);
+    void business;
+  });
+
+  it("STAFF can record but cannot ask for the month's numbers or record owner withdrawals", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const staffPhone = `98${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    expect(all(await send(staffPhone, "milk 100"))).toContain("₹100");
+    expect(all(await send(staffPhone, "how much did I earn this month?"))).toMatch(/owner/i);
+    await send(phone, "x");
+    const w = all(await send(staffPhone, "took 500 from the shop for home"));
+    expect(w).toMatch(/owner|role/i);
+  });
+
+  it("an unknown number is onboarded with the right categories", async () => {
+    const phone = `97${String(Date.now()).slice(-8)}`;
+    const a = all(await send(phone, "hi"));
+    expect(a.toLowerCase()).toContain("business");
+    const b = all(await send(phone, "I run a bakery"));
+    expect(b.toLowerCase()).toContain("bakery");
+    expect(all(await send(phone, "flour 800"))).toContain("₹800");
+  });
+});
+
+describe.skipIf(!up)("LLM interpreter safety (stubbed model)", () => {
+  const stub = (interp: object) => {
+    process.env.ANTHROPIC_API_KEY = "test";
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ content: [{ type: "tool_use", input: interp }] }), { status: 200 }));
+  };
+  afterEach(() => { vi.unstubAllGlobals(); delete process.env.ANTHROPIC_API_KEY; });
+  const draft = (o: object) => ({ type: "PURCHASE", amount: null, category: "milk", description: null, date: null, time: null, paymentMode: null, party: null, partyKind: null, quantity: null, unit: null, refundFrom: null, transfer: null, costKind: null, notes: null, confidence: 0.9, ambiguity: null, ...o });
+
+  it("an amount the model invents (not in the message) is confirmed, never saved silently", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    stub({ intent: "record", language: "en", drafts: [draft({ amount: 999 })], query: null, edit: null, undo: null, setLanguage: null, cashCount: null, addCategory: null });
+    const r = await send(phone, "the dairy fellow came again this morning");
+    expect(await db.transaction.count()).toBe(0);
+    expect(r[0].buttons).toBeTruthy();
+  });
+
+  it("a model amount that matches the message is saved", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    stub({ intent: "record", language: "en", drafts: [draft({ amount: 480 })], query: null, edit: null, undo: null, setLanguage: null, cashCount: null, addCategory: null });
+    await send(phone, "the dairy fellow was paid four hundred eighty-ish, I mean 480 for the morning supply");
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("model failure falls back to the rules without losing the message", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    process.env.ANTHROPIC_API_KEY = "test";
+    vi.stubGlobal("fetch", async () => new Response("boom", { status: 500 }));
+    expect(all(await send(phone, "milk 300"))).toContain("₹300");
+    expect(await db.transaction.count()).toBe(1);
+  });
+});

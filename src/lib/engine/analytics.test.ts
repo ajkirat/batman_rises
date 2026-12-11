@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import { buildPostings } from "../postings";
+import { byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, unusualExpenses, type TxnRow } from "./analytics";
+import { TXN_TYPES } from "../domain";
+
+let n = 0;
+const row = (o: Partial<TxnRow>): TxnRow => ({ id: `r${n++}`, seq: n, type: "EXPENSE", amountMinor: 10000, date: "2026-12-11", paymentMode: "CASH", categorySlug: "petrol", categoryName: "Petrol", partyId: null, partyName: null, description: null, meta: {}, createdAt: new Date(), ...o });
+
+describe("analytics", () => {
+  it("the spec's example day: sales 2500, milk 600, sugar 200, petrol 150", () => {
+    const s = summarize([
+      row({ type: "INCOME", amountMinor: 250000, categorySlug: "sales" }),
+      row({ type: "PURCHASE", amountMinor: 60000, categorySlug: "milk" }),
+      row({ type: "PURCHASE", amountMinor: 20000, categorySlug: "sugar" }),
+      row({ type: "EXPENSE", amountMinor: 15000 }),
+    ]);
+    expect(s.sales).toBe(250000);
+    expect(s.totalSpend).toBe(95000);
+    expect(s.net).toBe(155000);
+  });
+  it("cash movements never touch results", () => {
+    const rows = ["OWNER_WITHDRAWAL", "OWNER_INVESTMENT", "TRANSFER", "SUPPLIER_PAYMENT", "CUSTOMER_PAYMENT", "LOAN_RECEIVED", "LOAN_REPAYMENT", "EMPLOYEE_ADVANCE"].map((type) => row({ type: type as TxnRow["type"], amountMinor: 200000 }));
+    const s = summarize(rows);
+    expect([s.sales, s.totalSpend, s.net]).toEqual([0, 0, 0]);
+    expect(s.ownerWithdrawals).toBe(200000);
+  });
+  it("wastage is shown but changes no total", () => {
+    const s = summarize([row({ type: "PURCHASE", amountMinor: 100000 }), row({ type: "WASTAGE", amountMinor: 20000 })]);
+    expect(s.totalSpend).toBe(100000);
+    expect(s.wastage).toBe(20000);
+  });
+  it("refunds reduce sales or purchases", () => {
+    const s = summarize([row({ type: "INCOME", amountMinor: 100000 }), row({ type: "REFUND", amountMinor: 10000, meta: { refundFrom: "CUSTOMER" } }), row({ type: "PURCHASE", amountMinor: 50000 }), row({ type: "REFUND", amountMinor: 5000, meta: { refundFrom: "SUPPLIER" } })]);
+    expect(s.sales).toBe(90000);
+    expect(s.purchases).toBe(45000);
+  });
+  it("collections split cash / digital / credit", () => {
+    const s = summarize([row({ type: "INCOME", amountMinor: 100, paymentMode: "CASH" }), row({ type: "INCOME", amountMinor: 200, paymentMode: "UPI" }), row({ type: "CREDIT_GIVEN", amountMinor: 300, paymentMode: "CREDIT" })]);
+    expect(s.collections).toEqual({ cash: 100, digital: 200, credit: 300 });
+  });
+  it("category breakdown and supplier payments", () => {
+    const rows = [row({ type: "PURCHASE", categorySlug: "milk", categoryName: "Milk", amountMinor: 500, partyId: "b", partyName: "Babu" }), row({ type: "SUPPLIER_PAYMENT", amountMinor: 700, partyId: "b", partyName: "Babu" }), row({ type: "PURCHASE", categorySlug: "milk", categoryName: "Milk", amountMinor: 100, paymentMode: "CREDIT", partyId: "c", partyName: "Cee" })];
+    expect(spendByCategory(rows)[0]).toMatchObject({ key: "milk", amountMinor: 600, count: 2 });
+    expect(paidToParties(rows)).toEqual([expect.objectContaining({ label: "Babu", amountMinor: 1200 })]);
+  });
+  it("daily series fills empty days", () => {
+    const p = byDay([row({ type: "INCOME", amountMinor: 100, date: "2026-12-10" })], "2026-12-09", "2026-12-11");
+    expect(p.map((x) => x.sales)).toEqual([0, 100, 0]);
+  });
+  it("category change percentages", () => {
+    const c = categoryChanges([row({ type: "PURCHASE", categorySlug: "milk", categoryName: "Milk", amountMinor: 118000 })], [row({ type: "PURCHASE", categorySlug: "milk", categoryName: "Milk", amountMinor: 100000 })]);
+    expect(c[0]).toMatchObject({ changePct: 18, deltaMinor: 18000 });
+  });
+  it("unusual spend needs history and is relative to the typical entry", () => {
+    const hist = Array.from({ length: 6 }, () => row({ type: "PURCHASE", categorySlug: "milk", amountMinor: 30000 }));
+    const big = row({ type: "PURCHASE", categorySlug: "milk", amountMinor: 200000 });
+    expect(unusualExpenses([big], hist)).toHaveLength(1);
+    expect(unusualExpenses([big], hist.slice(0, 2))).toHaveLength(0);
+  });
+  it("insights stay quiet without enough evidence", () => {
+    const quiet = insights({ today: "2026-12-11", last14: [], thisWeek: [], prevWeek: [], todayRows: [row({ type: "INCOME" })], payables: [] });
+    expect(quiet).toEqual([]);
+    const noSales = insights({ today: "2026-12-11", last14: [], thisWeek: [], prevWeek: [], todayRows: [row({ type: "PURCHASE" })], payables: [] });
+    expect(noSales).toEqual([{ kind: "no_sales_today" }]);
+  });
+  it("sales-down insight needs 4 days of sales data", () => {
+    const old = [0, 1, 2, 3].map((i) => row({ type: "INCOME", amountMinor: 100000, date: `2026-12-0${i + 1}` }));
+    const recent = [row({ type: "INCOME", amountMinor: 20000, date: "2026-12-10" })];
+    const i = insights({ today: "2026-12-11", last14: [...old, ...recent], thisWeek: [], prevWeek: [], todayRows: [], payables: [] });
+    expect(i.some((x) => x.kind === "sales_down")).toBe(true);
+    const few = insights({ today: "2026-12-11", last14: [old[0], ...recent], thisWeek: [], prevWeek: [], todayRows: [], payables: [] });
+    expect(few.some((x) => x.kind === "sales_down")).toBe(false);
+  });
+  it("contribution agrees with the double-entry postings for every type", () => {
+    // P&L classes derived from postings must match the analytics classes.
+    for (const type of TXN_TYPES) {
+      const meta = type === "REFUND" ? { refundFrom: "CUSTOMER" as const } : type === "TRANSFER" ? { transfer: { from: "CASH" as const, to: "BANK" as const } } : {};
+      const lines = buildPostings({ type, amountMinor: 1000, paymentMode: "CASH", partyId: "p", meta });
+      const net = (a: string) => lines.filter((l) => l.account === a).reduce((s, l) => s + l.debitMinor - l.creditMinor, 0) + 0;
+      const c = contribution({ type, amountMinor: 1000, meta });
+      const z = (n: number) => n + 0;
+      expect(z(c.sales), type).toBe(z(-net("SALES") - net("SALES_RETURNS")));
+      expect(z(c.opex), type).toBe(z(net("OPERATING_EXPENSE")));
+      expect(z(c.salary), type).toBe(z(net("SALARY")));
+      // Wastage moves cost out of purchases into losses: together they equal what the contribution says is purchases
+      expect(z(c.purchases), type).toBe(z(net("PURCHASES") + net("WASTAGE")));
+    }
+  });
+});

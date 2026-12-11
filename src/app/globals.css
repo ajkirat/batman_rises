@@ -1,0 +1,9 @@
+@import "tailwindcss";
+
+:root { --brand: #0f766e; --ink: #0f172a; }
+body { color: var(--ink); background: #f8fafc; font-family: ui-sans-serif, system-ui, "Noto Sans", "Noto Sans Devanagari", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Malayalam", sans-serif; }
+@media print {
+  nav, .no-print { display: none !important; }
+  body { background: white; }
+  .card { box-shadow: none !important; border: 1px solid #cbd5e1; break-inside: avoid; }
+}
