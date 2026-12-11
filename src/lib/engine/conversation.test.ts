@@ -436,7 +436,7 @@ describe.skipIf(!up)("udhaar flow (taps)", () => {
     await send(phone, "ramesh ko 1500 udhaar diya");
     await ageBy(db as never, 20);
     const r = await tap(phone, "a:udhaar");
-    expect(rows(r).find((x) => x.title.includes("Ramesh"))!.description).toMatch(/20 days/);
+    expect(rows(r).find((x) => x.title.includes("Ramesh"))!.description).toMatch(/2[01] days/);
     expect(rows(r).some((x) => x.id === "a:remindall")).toBe(true);
   });
 

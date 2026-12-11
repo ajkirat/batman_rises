@@ -27,6 +27,9 @@ export function labelFor(x: LineItem, lang: Lang): string {
   const generic = !x.categorySlug || GENERIC.has(x.categorySlug);
   const cat = x.categorySlug ? categoryLabel(x.categorySlug, x.categoryName ?? x.categorySlug, lang) : null;
   switch (x.type) {
+    case "REFUND": // always from the shopkeeper's side: money you got back, or money you gave back
+      if (x.meta?.refundFrom) return t(lang, x.meta.refundFrom === "SUPPLIER" ? "lbl.refund_in" : "lbl.refund_out") + (x.partyName ? ` · ${x.partyName}` : "");
+      return typeLabel;
     case "INCOME":
     case "CREDIT_GIVEN":
       return (cat ?? typeLabel) + (x.type === "CREDIT_GIVEN" && x.partyName ? ` · ${x.partyName}` : "");
