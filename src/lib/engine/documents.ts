@@ -45,10 +45,11 @@ export async function receiveDocument(c: Ctx, media: { bytes: Buffer; mime: stri
   }
 
   const guess = findCategory([caption, ...r.items.map((i) => i.name)].filter(Boolean).join(" "), c.ctx.cats);
-  const type = r.kind === "sale" ? "INCOME" : normalizeType(guess?.kind === "OPERATING" ? "EXPENSE" : "PURCHASE", guess?.kind ?? null);
+  // This app tracks expenses for now: every bill photo is an expense, whatever the reader thinks it is. Stock-type items are purchases, the rest running costs.
+  const type = normalizeType(guess?.kind === "OPERATING" ? "EXPENSE" : "PURCHASE", guess?.kind ?? null);
   const date = r.date && r.date <= c.today ? r.date : c.today;
   const txn: Resolved = {
-    type, amountMinor: rupeesToMinor(r.total), categorySlug: guess?.slug ?? (type === "INCOME" ? "sales" : type === "PURCHASE" ? "goods" : "other_expense"), description: r.merchant,
+    type, amountMinor: rupeesToMinor(r.total), categorySlug: guess?.slug ?? (type === "PURCHASE" ? "goods" : "other_expense"), description: r.merchant,
     date, time: null, paymentMode: "CASH", partyId: null, partyName: null, partyKind: null, meta: {}, confidence: 0.9, notes: null,
   };
   const doc = await c.db.document.create({

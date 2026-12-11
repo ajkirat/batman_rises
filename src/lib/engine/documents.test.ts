@@ -52,6 +52,15 @@ describe.skipIf(!up)("bill photos (real Postgres, stubbed vision)", () => {
     expect(await db.transaction.count()).toBe(1);
   });
 
+  it("a bill is always an expense, even if the reader calls it a sale", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    stubVision({ ...bill, vendor: "Raju Stores", kind: "sale" });
+    const r = await photo(phone, "bytes-S");
+    await yes(phone, r[0].buttons![0].id);
+    const t = await db.transaction.findFirstOrThrow();
+    expect(["EXPENSE", "PURCHASE"]).toContain(t.type);
+  });
+
   it("something that is not a bill is never recorded", async () => {
     const { phone, db } = await newBusiness("tea_shop");
     stubVision({ is_receipt: false, items: [] });
