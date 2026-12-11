@@ -27,6 +27,7 @@ export default async function More() {
         {can(s.role, "members") && <Act id="a:team" title="My team" className={row}>My team: add, change, remove <span className="text-[var(--muted)]">›</span></Act>}
         <Act id="a:undolast" title="Undo last entry" className={row}>Undo my last entry <span className="text-[var(--muted)]">›</span></Act>
         <Act id="a:lang" title="Language" className={row}>Bhasha / Language <span className="text-[var(--muted)]">›</span></Act>
+        {full && <Link href="/dashboard/settings#summary" className={row}>Send me a summary on WhatsApp {arrow}</Link>}
         <Link href="/dashboard/settings" className={row}>Settings &amp; my data {arrow}</Link>
       </div>
       <form action={signOut} className="mt-4"><button className="pen o w-full">Sign out</button></form>

@@ -6,6 +6,11 @@ import { rawDb } from "@/lib/db";
 import { rateLimit } from "@/lib/auth";
 import { endSession, requireSession } from "@/lib/session";
 import { Card } from "../../ui";
+import { buildSummary } from "@/lib/engine/respond";
+import { sendMessages } from "@/lib/channels/whatsapp";
+import { decrypt } from "@/lib/crypto";
+import { todayIn } from "@/lib/dates";
+import type { Lang } from "@/lib/domain";
 
 async function addStaff(form: FormData) {
   "use server";
@@ -31,6 +36,24 @@ async function removeStaff(form: FormData) {
   redirect("/dashboard/settings?ok=removed");
 }
 
+/** On-demand summary to the signed-in person's own WhatsApp: today, the last 7 days, or last month. */
+async function sendSummaryNow(form: FormData) {
+  "use server";
+  const s = await requireSession();
+  if (!can(s.role, "query.full")) redirect("/dashboard/settings?e=denied");
+  const kind = String(form.get("kind"));
+  if (kind !== "DAILY" && kind !== "WEEKLY" && kind !== "MONTHLY") redirect("/dashboard/settings?e=input");
+  if (!(await rateLimit(`sum:${s.memberId}`, 6, 3600))) redirect("/dashboard/settings?e=slow");
+  const [biz, me] = await Promise.all([rawDb.business.findUnique({ where: { id: s.businessId }, select: { timezone: true, preferredLanguage: true } }), rawDb.member.findUnique({ where: { id: s.memberId }, select: { phoneEnc: true, lastLanguage: true } })]);
+  const phone = decrypt(me?.phoneEnc);
+  if (!phone) redirect("/dashboard/settings?e=nosend");
+  const lang = ((biz?.preferredLanguage ?? me?.lastLanguage) as Lang | null) ?? "en";
+  const text = await buildSummary(s.db, kind as "DAILY", todayIn(biz?.timezone ?? "Asia/Kolkata"), lang);
+  let ok = true;
+  try { await sendMessages(phone!, [{ text }]); } catch { ok = false; }
+  redirect(ok ? "/dashboard/settings?ok=sent" : "/dashboard/settings?e=nosend");
+}
+
 async function setLanguage(form: FormData) {
   "use server";
   const s = await requireSession();
@@ -51,7 +74,7 @@ async function destroy(form: FormData) {
   redirect("/?deleted=1");
 }
 
-const MSG: Record<string, string> = { denied: "Only the owner can do that.", role: "Pick a role.", input: "Enter a name and a 10-digit number.", taken: "That number already belongs to a business.", self: "You cannot remove yourself.", confirm: "The name did not match, nothing was deleted.", slow: "Too many attempts. Try later.", added: "Team member added.", removed: "Team member removed.", saved: "Saved." };
+const MSG: Record<string, string> = { denied: "Only the owner can do that.", role: "Pick a role.", input: "Enter a name and a 10-digit number.", taken: "That number already belongs to a business.", self: "You cannot remove yourself.", confirm: "The name did not match, nothing was deleted.", slow: "Too many attempts. Try later.", added: "Team member added.", removed: "Team member removed.", saved: "Saved.", sent: "Sent. Check your WhatsApp.", nosend: "I could not send it. WhatsApp only lets me message you if you wrote to me in the last 24 hours. Send me any message on WhatsApp, then try again." };
 
 export default async function Settings({ searchParams }: { searchParams: Promise<{ e?: string; ok?: string }> }) {
   const s = await requireSession();
@@ -63,6 +86,15 @@ export default async function Settings({ searchParams }: { searchParams: Promise
     <div className="space-y-4">
       <h1 className="text-2xl font-bold">Settings</h1>
       {note && <p role="status" className={`rounded p-2 text-sm ${sp.e ? "bg-red-50 text-red-800" : "bg-teal-50 text-teal-900"}`}>{note}</p>}
+      {can(s.role, "query.full") && (
+        <div id="summary"><Card title="Summary on WhatsApp" note="Sends the same summary the evening job sends, to your own WhatsApp, right now.">
+          <form action={sendSummaryNow} className="flex flex-wrap gap-2">
+            <button name="kind" value="DAILY" className="pen">Today</button>
+            <button name="kind" value="WEEKLY" className="pen o">Last 7 days</button>
+            <button name="kind" value="MONTHLY" className="pen o">Last month</button>
+          </form>
+        </Card></div>
+      )}
       <Card title="Language of replies">
         <form action={setLanguage} className="flex gap-2">
           <select name="lang" defaultValue={biz?.preferredLanguage ?? ""} className={input} disabled={!can(s.role, "settings")}>
