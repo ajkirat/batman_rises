@@ -6,7 +6,7 @@ import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catal
 import { encrypt, hashPin, phoneHash, verifyPin } from "../crypto";
 import { rawDb } from "../db";
 import { todayIn, type DateStr } from "../dates";
-import { LANGS, LANG_NAMES, type Lang, type TxnType } from "../domain";
+import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -17,12 +17,13 @@ import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu
 import { shortDate } from "../dates";
 import { normalize } from "../text";
 import {
-  addCustomCategory, balances, getLiveTxn, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
+  addCustomCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
   type Actor, type FoundTxn,
 } from "./ledger";
 import { receiveDocument, type DocPending } from "./documents";
 import { loadContext, recentTxns, validationCtx, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
+import { TYPE_LABEL } from "../lang/messages";
 import { labelFor, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
 import { findCategory, findParty, normalizeType, validateDraft, type Question, type Resolved } from "./validate";
 
@@ -276,7 +277,11 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
   const text = renderRecorded(saved, dayRows, { lang: env.lang, addr: env.member.address, today: env.today, showHints: env.hints });
   const list = ids.slice(-6).join(",");
   // Everything after the first message is a tap: undo, fix, or open the menu.
-  const buttons = ids.length === 1
+  const first = ready[0].txn;
+  const settlement = ids.length === 1 && (first.type === "CUSTOMER_PAYMENT" || first.type === "SUPPLIER_PAYMENT") && first.paymentMode === "CASH";
+  const buttons = ids.length === 1 && !first.categorySlug
+    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, ...(settlement ? [{ id: `a:mode:${ids[0]}:UPI`, title: t(env.lang, "btn.by_upi") }] : []), { id: "a:menu", title: t(env.lang, "btn.menu") }]
+    : ids.length === 1
     ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo_all") }, { id: `a:fix:${list}`, title: t(env.lang, "btn.fix_one") }, { id: "a:menu", title: t(env.lang, "btn.menu") }];
   return [{ text, buttons }];
@@ -537,11 +542,81 @@ const menuList = (env: Env, head: string): OutMsg => ({
     button: t(env.lang, "btn.menu"),
     rows: [
       ...(["today", "week", "month", "top", "owe", "cash"] as const).map((k) => ({ id: `m:${k}`, title: t(env.lang, `menu.${k}` as MsgKey) })),
-      { id: "a:undolast", title: t(env.lang, "menu.undo") }, { id: "a:dash", title: t(env.lang, "menu.dash") }, { id: "a:lang", title: t(env.lang, "menu.lang") },
+      { id: "a:udhaar", title: t(env.lang, "menu.udhaar") }, { id: "a:undolast", title: t(env.lang, "menu.undo") }, { id: "a:dash", title: t(env.lang, "menu.dash") }, { id: "a:lang", title: t(env.lang, "menu.lang") },
     ],
   },
 });
 const withMenu = (m: OutMsg, env: Env): OutMsg => (m.buttons || m.list ? m : { ...m, buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] });
+
+const toResolved = (f: FoundTxn): Resolved => ({
+  type: f.type, amountMinor: f.amountMinor, categorySlug: f.categorySlug, description: f.description, date: f.date, time: null, paymentMode: f.paymentMode,
+  partyId: f.partyId, partyName: f.partyName, partyKind: null, meta: f.meta, confidence: 1, notes: null,
+});
+
+/** Ask for an amount by typing, then record through the normal validator (so every safety check still applies). */
+async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg[]> {
+  const question: Question = { kind: "amount", options: [], params: { what: who } };
+  await createPending(env, "CLARIFY", { msgId: null, method: "TEXT", lang: env.lang, queue: [], current: { item: { draft, idx: 0, skip: [], asked: true }, question } } satisfies ClarifyP);
+  return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
+}
+
+/** Udhaar: who owes you, who you owe, a statement per person, and one-tap settling. Everything is read from the ledger. */
+async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2: string | undefined): Promise<OutMsg[]> {
+  const lang = env.lang;
+  if (!can(env.member.role, "query.full")) return [{ text: t(lang, "perm.denied") }];
+  const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  const parties = (await loadParties(env.db));
+  const owing = (p: { receivableMinor: number; payableMinor: number }) => p.receivableMinor - p.payableMinor;
+
+  if (verb === "udhaar") {
+    const open = parties.filter((p) => p.receivableMinor > 0 || p.payableMinor > 0).sort((a, b) => Math.abs(owing(b)) - Math.abs(owing(a)));
+    const recv = open.reduce((s, p) => s + p.receivableMinor, 0), pay = open.reduce((s, p) => s + p.payableMinor, 0);
+    const rows = open.slice(0, 8).map((p) => ({
+      id: `a:party:${p.id}`, title: Array.from(`${p.name} · ${formatINR(Math.abs(owing(p)))}`).slice(0, 24).join(""), description: t(lang, owing(p) > 0 ? "ud.owes_you" : "ud.you_owe"),
+    }));
+    rows.push({ id: "a:newudhaar", title: t(lang, "btn.new_udhaar"), description: "" });
+    return [{ text: open.length ? t(lang, "ud.summary", { recv: formatINR(recv), pay: formatINR(pay) }) : t(lang, "ud.none"), list: { button: t(lang, "btn.choose"), rows: rows.map((r) => (r.description ? r : { id: r.id, title: r.title })) } }];
+  }
+
+  if (verb === "newudhaar") {
+    return askAmountFor(env, { ...blankDraft(), type: "CREDIT_GIVEN", partyKind: "CUSTOMER", paymentMode: "CREDIT", category: "sales", confidence: 0.95 }, t(lang, "menu.udhaar"));
+  }
+
+  const p = parties.find((x) => x.id === id);
+  if (!p) return [{ text: t(lang, "stale") }];
+  const bal = owing(p);
+
+  if (verb === "party") {
+    const rows = await loadRows(env.db, { partyId: p.id });
+    const lines = rows.slice(-5).reverse().map((r) => `• ${shortDate(r.date)} · ${TYPE_LABEL[r.type][lang]} · ${formatINR(r.amountMinor)}`);
+    const head = t(lang, bal > 0 ? "ud.bal_owes" : bal < 0 ? "ud.bal_you_owe" : "ud.bal_zero", { name: p.name, amt: formatINR(Math.abs(bal)) });
+    const text = [head, ...(lines.length ? ["", t(lang, "ud.recent"), ...lines] : [])].join("\n");
+    const buttons = bal > 0
+      ? [{ id: `a:gotpay:${p.id}`, title: t(lang, "btn.got_payment") }, { id: `a:gave:${p.id}`, title: t(lang, "btn.give_more") }, { id: `a:remind:${p.id}`, title: t(lang, "btn.remind") }]
+      : bal < 0 ? [{ id: `a:ipaid:${p.id}`, title: t(lang, "btn.i_paid") }, menuBtn] : [{ id: `a:gave:${p.id}`, title: t(lang, "btn.give_more") }, menuBtn];
+    return [{ text, buttons }];
+  }
+
+  if (verb === "gotpay" || verb === "ipaid") {
+    if (bal === 0) return [{ text: t(lang, "ud.bal_zero", { name: p.name }), buttons: [menuBtn] }];
+    return [{ text: t(lang, "ud.how_much", { name: p.name }), buttons: [{ id: `a:settle:${p.id}:full`, title: t(lang, "btn.full", { amt: formatINR(Math.abs(bal)) }) }, { id: `a:settle:${p.id}:part`, title: t(lang, "btn.part") }, menuBtn] }];
+  }
+
+  if (verb === "settle" || verb === "gave") {
+    if (!can(env.member.role, "record")) return [{ text: t(lang, "perm.denied") }];
+    const draft: Draft = verb === "gave"
+      ? { ...blankDraft(), type: "CREDIT_GIVEN", party: p.name, partyKind: p.kind, paymentMode: "CREDIT", category: "sales", confidence: 0.95 }
+      : { ...blankDraft(), type: bal > 0 ? "CUSTOMER_PAYMENT" : "SUPPLIER_PAYMENT", party: p.name, partyKind: p.kind, paymentMode: "CASH", confidence: 0.95 };
+    if (verb === "settle" && arg2 === "full") return runBatch(env, { msgId: null, method: "TEXT", lang, queue: [{ draft: { ...draft, amount: Math.abs(bal) / 100 }, idx: 0, skip: [], asked: true }] });
+    return askAmountFor(env, draft, p.name);
+  }
+
+  if (verb === "remind") {
+    if (bal <= 0) return [{ text: t(lang, "ud.bal_zero", { name: p.name }), buttons: [menuBtn] }];
+    return [{ text: t(lang, "ud.remind_head", { name: p.name }) }, { text: t(lang, "ud.reminder", { name: p.name, amt: formatINR(bal), shop: env.biz.name }), buttons: [menuBtn] }];
+  }
+  return [{ text: t(lang, "stale") }];
+}
 
 async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   const [kind, verb, arg, arg2] = id.split(":");
@@ -560,6 +635,14 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   }
   switch (verb) {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
+    case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
+    case "mode": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f || !(PAYMENT_MODES as readonly string[]).includes(arg2)) return [{ text: t(lang, "stale") }];
+      const next = { ...toResolved(f), paymentMode: arg2 as PaymentMode };
+      return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next }) : execEdit(env, f.id, next);
+    }
     case "undolast": return startUndo(env, null);
     case "dash": {
       const url = await env.deps.dashboardUrl?.({ id: env.member.id, businessId: env.biz.id });

@@ -312,3 +312,105 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
     expect(all(await tap(staffPhone, btn(mine, /Undo/)))).toContain("Cancelled");
   });
 });
+
+describe.skipIf(!up)("udhaar flow (taps)", () => {
+  const englishShop = async () => {
+    const b = await newBusiness("tea_shop");
+    await b.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
+    return b;
+  };
+  const rows = (r: OutMsg[]) => r.find((x) => x.list)!.list!.rows;
+  const btnId = (r: OutMsg[], title: RegExp) => r.flatMap((x) => x.buttons ?? []).find((b) => title.test(b.title))!.id;
+
+  it("lists who owes you and who you owe, with totals from the ledger", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    await send(phone, "bought stock 2000 on credit from Kumar");
+    const r = await tap(phone, "a:udhaar");
+    expect(r[0].text).toContain("₹1,500");
+    expect(r[0].text).toContain("₹2,000");
+    const titles = rows(r).map((x) => x.title).join("|");
+    expect(titles).toContain("Ramesh");
+    expect(titles).toContain("Kumar");
+    expect(rows(r).some((x) => x.id === "a:newudhaar")).toBe(true);
+  });
+
+  it("a person's statement shows the balance and offers Got payment / Give more / Send reminder", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const list = await tap(phone, "a:udhaar");
+    const st = await tap(phone, rows(list).find((x) => x.title.includes("Ramesh"))!.id);
+    expect(st[0].text).toContain("Ramesh owes you ₹1,500");
+    expect(st[0].buttons!.map((b) => b.title)).toEqual(["Got payment", "Give more udhaar", "Send reminder"]);
+  });
+
+  it("Got payment -> Full is two taps, settles the balance, and does not touch sales", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const st = await tap(phone, rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id);
+    const ask = await tap(phone, btnId(st, /Got payment/));
+    const done = await tap(phone, btnId(ask, /Full/));
+    expect(all(done)).toContain("₹1,500");
+    expect(done[0].buttons!.map((b) => b.title)).toContain("It was UPI");
+    expect(all(await tap(phone, "a:udhaar"))).toMatch(/settled|No udhaar/i);
+    expect(summarize(await loadRows(db)).sales).toBe(150000); // the payment is not a second sale
+    expect((await balances(db)).cashMinor).toBe(150000);
+    // one tap moves it to the bank instead
+    await tap(phone, btnId(done, /UPI/));
+    const b = await balances(db);
+    expect([b.cashMinor, b.bankMinor]).toEqual([0, 150000]);
+  });
+
+  it("Part payment asks for a number, then records exactly that", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const st = await tap(phone, rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id);
+    const ask = await tap(phone, btnId(st, /Got payment/));
+    expect(all(await tap(phone, btnId(ask, /Part/)))).toContain("how much");
+    expect(all(await send(phone, "500"))).toContain("₹500");
+    const again = await tap(phone, "a:udhaar");
+    expect(again[0].text).toContain("₹1,000");
+  });
+
+  it("Give more udhaar adds to the same person; I paid settles a supplier", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1000 udhaar diya");
+    const st = await tap(phone, rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id);
+    await tap(phone, btnId(st, /Give more/));
+    await send(phone, "300");
+    expect((await tap(phone, "a:udhaar"))[0].text).toContain("₹1,300");
+    await send(phone, "bought stock 2000 on credit from Kumar");
+    const kumar = rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Kumar"))!;
+    const pay = await tap(phone, btnId(await tap(phone, kumar.id), /I paid/));
+    await tap(phone, btnId(pay, /Full/));
+    expect((await tap(phone, "a:udhaar"))[0].text).not.toContain("Kumar");
+  });
+
+  it("New udhaar: amount typed, then the person is chosen from a list or typed", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "ramesh ko 100 udhaar diya");
+    expect(all(await tap(phone, "a:newudhaar"))).toContain("how much");
+    const who = await send(phone, "250");
+    const q = who.find((x) => x.list || x.buttons)!;
+    expect((q.list?.rows ?? q.buttons!).map((x) => x.title).join("|")).toContain("Someone else");
+    await send(phone, "Suresh");
+    const parties = await db.party.findMany({ select: { name: true } });
+    expect(parties.map((p) => p.name).sort()).toEqual(["Ramesh", "Suresh"]);
+  });
+
+  it("Send reminder gives a message to forward, in the shop's language, with the exact amount", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const st = await tap(phone, rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id);
+    const r = await tap(phone, btnId(st, /reminder/i));
+    expect(r.map((x) => x.text).join("\n")).toMatch(/Ramesh.*₹1,500/s);
+  });
+
+  it("staff cannot see the udhaar book", async () => {
+    const { phone, db } = await englishShop();
+    const staffPhone = `94${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    expect(all(await tap(staffPhone, "a:udhaar"))).toMatch(/owner|role/i);
+  });
+});
