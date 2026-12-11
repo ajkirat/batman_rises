@@ -953,3 +953,63 @@ describe.skipIf(!up)("adding people from WhatsApp", () => {
     expect((await db.member.findFirstOrThrow({ where: { id: raju.id } })).role).toBe("MANAGER");
   });
 });
+
+describe.skipIf(!up)("sales and expenses are told apart, recorded first", () => {
+  const types = async (db: Awaited<ReturnType<typeof newBusiness>>["db"]) => (await db.transaction.findMany({ where: { reversesId: null }, include: { category: true }, orderBy: { seq: "asc" } })).map((r) => [r.description, r.type, r.category?.slug]);
+
+  it("'veg puff 30' is a sale even in a flower shop, recorded at once", async () => {
+    const { phone, db } = await newBusiness("flower_shop");
+    const r = await send(phone, "veg puff 30");
+    expect(all(r)).toMatch(/Recorded/);
+    expect(all(r)).toMatch(/Veg puff/);
+    expect(await types(db)).toEqual([["Veg puff", "INCOME", "sales"]]);
+  });
+
+  it("a tea shop files tea and puffs under its own sales lines; tea powder is still an expense", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "tea 20");
+    await send(phone, "veg puff 35");
+    await send(phone, "tea powder 250");
+    expect(await types(db)).toEqual([["Tea", "INCOME", "tea_sales"], ["Veg puff", "INCOME", "snack_sales"], ["Tea powder", "PURCHASE", "groceries"]]);
+  });
+
+  it("saying they bought it makes it an expense", async () => {
+    const { phone, db } = await newBusiness("flower_shop");
+    await send(phone, "bought veg puff for staff 200");
+    const rows = await types(db);
+    expect(rows[0][1]).not.toBe("INCOME");
+  });
+
+  it("one tap flips a wrong guess either way", async () => {
+    const { phone, db } = await newBusiness("flower_shop");
+    const r = await send(phone, "veg puff 30");
+    const flip = r.flatMap((x) => x.buttons ?? []).find((b) => /expense/i.test(b.title))!;
+    expect(flip).toBeTruthy();
+    expect(all(await tap(phone, flip.id))).toMatch(/Updated|Changed|₹30/i);
+    expect((await types(db)).at(-1)?.[1]).toMatch(/EXPENSE|PURCHASE/);
+    const live = await db.transaction.findFirstOrThrow({ where: { status: "CONFIRMED", reversesId: null, type: { in: ["EXPENSE", "PURCHASE"] } } });
+    const back = (await tap(phone, `a:flip:${live.id}`));
+    expect((await types(db)).at(-1)?.[1]).toBe("INCOME");
+    expect(all(back)).toMatch(/Updated|Changed|₹30/i);
+  });
+
+  it("the model decides unfamiliar words: a sale goes to sales, an ingredient stays an expense", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    process.env.ANTHROPIC_API_KEY = "test";
+    let n = 0;
+    vi.stubGlobal("fetch", async () => {
+      n++;
+      return n % 2 === 1 ? new Response("x", { status: 500 }) : new Response(JSON.stringify({ content: [{ type: "tool_use", input: { picks: [{ item: "kulfi", sale: true, slug: "sales" }, { item: "ginger", sale: false, slug: "groceries" }] } }] }), { status: 200 });
+    });
+    await send(phone, "kulfi 40");
+    await send(phone, "ginger 60");
+    vi.unstubAllGlobals(); delete process.env.ANTHROPIC_API_KEY;
+    expect(await types(db)).toEqual([["kulfi", "INCOME", "sales"], ["ginger", "PURCHASE", "groceries"]]);
+  });
+
+  it("several things sold in one message are each recorded as sales", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "samosa 20 and tea 10 and milk 300");
+    expect(await types(db)).toEqual([["Samosa", "INCOME", "snack_sales"], ["Tea", "INCOME", "tea_sales"], ["Milk", "PURCHASE", "groceries"]]);
+  });
+});

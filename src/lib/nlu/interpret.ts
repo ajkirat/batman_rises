@@ -4,6 +4,7 @@ import { interpretWithLlm, llmEnabled } from "./llm";
 import { interpretByRules } from "./rules";
 import { classifyItems } from "./classify";
 import { groupOfWords } from "../catalog";
+import { applyProducts } from "./products";
 import { type Interpretation, type NluContext } from "./schema";
 
 /** Intents the rule parser settles by itself; the LLM is never needed (or trusted) for these. */
@@ -35,7 +36,9 @@ async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Int
     ...i,
     drafts: i.drafts.map((d) => {
       if (!isBareItem(d)) return d;
-      const slug = picks[d.description!] ?? null;
+      const pick = picks[d.description!];
+      if (pick?.sale) return { ...d, type: "INCOME", category: pick.slug ?? "sales", ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
+      const slug = pick?.slug ?? null;
       const kind = slug ? ctx.categories.find((c) => c.slug === slug)?.kind : null;
       return { ...d, type: kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: slug, ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
     }),
@@ -58,9 +61,10 @@ function canonicalize(i: Interpretation): Interpretation {
 }
 
 export async function interpret(text: string, ctx: NluContext): Promise<Interpretation> {
-  const rules = interpretByRules(text, ctx);
+  // things a shop sells ("veg puff 30") are sales: settled by rule before anything is asked or guessed
+  const rules = applyProducts(interpretByRules(text, ctx), text, ctx.categories);
   if (RULE_ONLY.has(rules.intent) || !llmEnabled() || isClean(rules, text)) return defaultToExpense(rules, ctx);
   const llm = await interpretWithLlm(text, ctx);
   if (!llm) return defaultToExpense(rules, ctx); // offline or failing: the rule reading still protects the books by asking
-  return defaultToExpense(canonicalize({ ...llm, language: llm.language ?? rules.language }), ctx);
+  return defaultToExpense(applyProducts(canonicalize({ ...llm, language: llm.language ?? rules.language }), text, ctx.categories), ctx);
 }

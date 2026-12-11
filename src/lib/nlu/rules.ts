@@ -1,5 +1,6 @@
 // Deterministic interpreter. It understands the common ways shopkeepers write in the five languages and, just as importantly,
 // refuses to guess: anything it cannot settle is marked ambiguous and the engine asks. The LLM interpreter produces the same shape.
+import { productOf } from "./products";
 import { CATEGORIES, ITEMS, ITEM_BY_SLUG, aliasesOf } from "../catalog";
 import { CUES, cueIn, findPeriod, yesNo } from "../lang/cues";
 import { detectLanguage } from "../lang/detect";
@@ -136,7 +137,9 @@ function parseClause(clause: string, ctx: NluContext, idx: Map<string, CatRef>, 
   d.date = findDate(clause, ctx.today) ?? dateDefault;
   d.paymentMode = paymentMode(folded);
 
-  const cat = matchCategory(folded, idx);
+  // a sellable product ("veg puff") is not the ingredient word inside it ("veg"): leave it as a plain item for the product rule
+  const prod = productOf(clause.replace(/[\d,.₹]+/g, " "));
+  const cat = prod ? null : matchCategory(folded, idx);
   const party = matchParty(folded, raw, ctx);
   const has = (c: keyof typeof CUES) => cueIn(c, folded);
 
@@ -264,7 +267,8 @@ function parseClause(clause: string, ctx: NluContext, idx: Map<string, CatRef>, 
   const itemName = cat?.ref.item ? ITEM_BY_SLUG.get(cat.ref.item)?.names.en ?? null : null;
   if (itemName) d.description = itemName;
   else if (rest.length && !(party && !cat && rest.length === 0)) d.description = rest.join(" ").slice(0, 120) || null;
-  if (!cat && rest.length === 0 && d.type === null && !party) d.ambiguity = d.ambiguity ?? "type";
+  if (prod && !d.description && !party) d.description = prod.name;
+  if (!cat && rest.length === 0 && d.type === null && !party && !prod) d.ambiguity = d.ambiguity ?? "type";
   d.confidence = amt.ambiguous || d.ambiguity ? Math.min(conf, 0.5) : conf;
   return d;
 }

@@ -31,8 +31,12 @@ export function labelFor(x: LineItem, lang: Lang): string {
       if (x.meta?.refundFrom) return t(lang, x.meta.refundFrom === "SUPPLIER" ? "lbl.refund_in" : "lbl.refund_out") + (x.partyName ? ` · ${x.partyName}` : "");
       return typeLabel;
     case "INCOME":
-    case "CREDIT_GIVEN":
-      return (cat ?? typeLabel) + (x.type === "CREDIT_GIVEN" && x.partyName ? ` · ${x.partyName}` : "");
+    case "CREDIT_GIVEN": {
+      // a sale of a named item shows the item with its sales line beside it: "Veg puff (Snacks sales)"
+      const item = x.type === "INCOME" && x.description ? cap(itemLabel(x.description, lang)) : null;
+      const base = item ? (cat && item.toLowerCase() !== cat.toLowerCase() ? `${item} (${cat})` : item) : cat ?? typeLabel;
+      return base + (x.type === "CREDIT_GIVEN" && x.partyName ? ` · ${x.partyName}` : "");
+    }
     case "PURCHASE":
     case "EXPENSE":
     case "CREDIT_RECEIVED": {

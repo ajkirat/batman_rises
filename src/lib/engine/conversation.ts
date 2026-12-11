@@ -2,7 +2,7 @@ import "server-only";
 // The channel-agnostic heart of the product. A message arrives (text, a voice transcript or a button tap) and replies leave.
 // WhatsApp, a future SMS/Telegram adapter or the tests all talk to this one function; nothing here knows about Meta.
 import { Prisma } from "@/generated/prisma/client";
-import { BUSINESS_TYPE_BY_KEY, categoryLabel, itemLabel, groupOfWords, inferBusinessType } from "../catalog";
+import { BUSINESS_TYPE_BY_KEY, categoryLabel, itemLabel, groupOfWords, inferBusinessType, itemMatchLen } from "../catalog";
 import { decrypt, encrypt, hashPin, normalizePhone, phoneHash, verifyPin, waNumber } from "../crypto";
 import { rawDb } from "../db";
 import { endOfMonth, startOfMonth, todayIn, type DateStr } from "../dates";
@@ -18,6 +18,7 @@ import { t, type MsgKey } from "../lang/messages";
 import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
+import { productOf } from "../nlu/products";
 import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
@@ -283,6 +284,10 @@ async function runBatch(env: Env, batch: Batch, ready: Ready[] = []): Promise<Ou
   return out;
 }
 
+/** A plain item with an amount can be a sale or an expense, so one tap flips a wrong guess. Entries with a person or special type do not get it. */
+const flippable = (x: { type: string; description: string | null; partyId: string | null; partyName: string | null }) =>
+  !!x.description && (itemMatchLen(x.description) === 0 || !!productOf(x.description)) && !x.partyId && !x.partyName && ["INCOME", "EXPENSE", "PURCHASE"].includes(x.type);
+
 async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> {
   if (!ready.length) return [];
   const saved: SavedItem[] = [];
@@ -304,7 +309,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
   const buttons = ids.length === 1 && !first.categorySlug
     ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, ...(settlement ? [{ id: `a:mode:${ids[0]}:UPI`, title: t(env.lang, "btn.by_upi") }] : []), { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : ids.length === 1
-    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, { id: "a:menu", title: t(env.lang, "btn.menu") }]
+    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, flippable(first) ? { id: `a:flip:${ids[0]}`, title: t(env.lang, first.type === "INCOME" ? "btn.flip_to_exp" : "btn.flip_to_sale") } : { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo_all") }, { id: `a:fix:${list}`, title: t(env.lang, "btn.fix_one") }, { id: "a:menu", title: t(env.lang, "btn.menu") }];
   const out: OutMsg[] = [{ text, buttons }];
   // Budget warnings go to whoever may see the numbers, and only for entries dated this month
@@ -431,6 +436,9 @@ function applyChange(env: Env, f: FoundTxn, c: Change): { next: Resolved; old: s
     if (!cat) return null;
     if (cat.slug !== f.categorySlug) {
       next.categorySlug = cat.slug; next.type = normalizeType(f.type, cat.kind);
+      // moving a plain entry between a sales line and an expense category turns it into the other kind
+      if (cat.kind === "INCOME" && (f.type === "EXPENSE" || f.type === "PURCHASE")) next.type = "INCOME";
+      else if (cat.kind !== "INCOME" && f.type === "INCOME") next.type = cat.kind === "STOCK" ? "PURCHASE" : "EXPENSE";
       old = old || categoryLabel(f.categorySlug ?? "", f.categoryName ?? "", env.lang); nw = nw || categoryLabel(cat.slug, cat.name, env.lang); changed = true;
     }
   }
@@ -1096,6 +1104,20 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
       if (cats.length > (page + 1) * 9) rows.push({ id: `a:cat:${f.id}:${page + 1}`, title: t(lang, "btn.more") });
       return [{ text: `${t(lang, "pick.category")}\n${toLine(env, f)}`, list: { button: t(lang, "btn.choose"), rows } }];
     }
+    case "flip": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f || !flippable(f)) return [{ text: t(lang, "stale") }];
+      const have = new Set(env.ctx.cats.map((c) => c.slug));
+      const toExpense = f.type === "INCOME";
+      const target = toExpense
+        ? (groupOfWords(f.description ?? "")?.group ?? "other_expense")
+        : (() => { const p = productOf(f.description ?? ""); return p && have.has(p.income) ? p.income : "sales"; })();
+      const r = applyChange(env, f, { amount: null, category: have.has(target) ? target : toExpense ? "other_expense" : "sales", party: null, date: null, description: null });
+      if (r === null) return [{ text: t(lang, "edit.notfound") }];
+      if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
+      return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next }) : execEdit(env, f.id, r.next);
+    }
     case "setcat": {
       const f = await mine(arg);
       if (f === "denied") return [{ text: t(lang, "perm.denied") }];
@@ -1134,7 +1156,10 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
       const frag = interpretFragment(text, env.ctx);
       if (frag?.kind === "known_party") return handleUdhaar(env, "party", frag.partyId, undefined);
       if (frag && can(role, "record")) {
-        const draft = frag.kind === "draft" ? frag.draft : { ...blankDraft(), type: "EXPENSE" as const, description: frag.word, confidence: 0.8 };
+        const prod = frag.kind === "item_word" ? productOf(frag.word) : null;
+        const draft = frag.kind === "draft" ? frag.draft
+          : prod ? { ...blankDraft(), type: "INCOME" as const, category: env.ctx.cats.some((c) => c.slug === prod.income) ? prod.income : "sales", description: prod.name, confidence: 0.85 }
+          : { ...blankDraft(), type: "EXPENSE" as const, description: frag.word, confidence: 0.8 };
         return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }] });
       }
       return [withMenu({ text: t(lang, "unknown") }, env)];

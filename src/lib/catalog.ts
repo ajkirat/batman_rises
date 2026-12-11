@@ -40,7 +40,7 @@ const RAW: CatalogItem[] = [
   I("biscuits", "STOCK", "Biscuits", "बिस्कुट", "ಬಿಸ್ಕೆಟ್", "బిస్కెట్లు", "ബിസ്കറ്റ്", "biscuit biscuits biskut biskit cookies rusk"),
   I("tobacco", "STOCK", "Tobacco products", "तंबाकू", "ತಂಬಾಕು", "పొగాకు", "പുകയില", "tobacco tambaku gutka gutkha zarda khaini cigar"),
   I("cold_drinks", "STOCK", "Cold drinks", "कोल्ड ड्रिंक", "ಕೋಲ್ಡ್ ಡ್ರಿಂಕ್ಸ್", "కూల్ డ్రింక్స్", "കോൾഡ് ഡ്രിങ്ക്സ്", "cold-drink colddrink cold-drinks cooldrink soda thums coke pepsi juice"),
-  I("snacks", "STOCK", "Snacks", "नाश्ता", "ತಿಂಡಿ", "స్నాక్స్", "പലഹാരം", "snack snacks namkeen samosa vada bonda tindi palaharam nashta"),
+  I("snacks", "STOCK", "Snacks", "नाश्ता", "ತಿಂಡಿ", "స్నాక్స్", "പലഹാരം", "snack snacks namkeen tindi palaharam nashta"),
   I("bread_stock", "STOCK", "Bread and buns", "ब्रेड", "ಬ್ರೆಡ್", "బ్రెడ్", "ബ്രെഡ്", "bread buns pav"),
   I("cups", "STOCK", "Cups and plates", "कप", "ಕಪ್", "కప్పులు", "കപ്പ്", "cup cups glass glasses plates plate disposable paper-cup"),
   I("packaging", "STOCK", "Packaging", "पैकिंग", "ಪ್ಯಾಕಿಂಗ್", "ప్యాకింగ్", "പാക്കിംഗ്", "packaging packing packing-material cover covers carry-bag box boxes"),
@@ -142,6 +142,16 @@ export function groupOfWords(text: string): { group: string; item: Item } | null
   for (let n = 2; n <= words.length; n++) for (let i = 0; i + n <= words.length; i++) keys.add(words.slice(i, i + n).join(" "));
   for (const it of ITEMS) if (aliasesOf(it).some((a) => keys.has(foldKey(a)))) return { group: it.group, item: it };
   return null;
+}
+
+/** How many words the best-matching known item alias spans in some text (0 when none): lets "veg puff" (2) beat "veg" (1). */
+export function itemMatchLen(text: string): number {
+  const words = normalize(text).split(" ").map(fold);
+  const keys = new Set<string>();
+  for (let n = 1; n <= words.length; n++) for (let i = 0; i + n <= words.length; i++) keys.add(words.slice(i, i + n).join(" "));
+  let best = 0;
+  for (const it of ITEMS) for (const a of aliasesOf(it)) { const k = foldKey(a); if (keys.has(k)) best = Math.max(best, k.split(" ").length); }
+  return best;
 }
 
 export type BusinessType = { key: string; names: Record<Lang, string>; aliases: string; income: string[]; expenses: string[] };
