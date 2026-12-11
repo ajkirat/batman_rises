@@ -26,7 +26,7 @@ export default async function Income({ searchParams }: { searchParams: Promise<{
         <Card title="By customer"><Bars items={salesByCustomer(rows)} /></Card>
         <div className="md:col-span-2">
           <Card title="Who owes you">
-            {owing.length ? <table className="w-full text-sm"><tbody>{owing.map((p) => <tr key={p.id} className="border-t"><td className="py-1">{p.name}</td><td className="text-right tabular-nums">{inr(p.receivableMinor)}</td></tr>)}</tbody></table> : <p className="text-sm text-slate-500">Nobody owes you anything.</p>}
+            {owing.length ? <table className="w-full text-sm"><tbody>{owing.map((p) => <tr key={p.id} className="border-t"><td className="py-1">{p.name}</td><td className="text-right tabular-nums">{inr(p.receivableMinor)}</td></tr>)}</tbody></table> : <p className="text-sm text-[var(--muted)]">Nobody owes you anything.</p>}
           </Card>
         </div>
       </div>

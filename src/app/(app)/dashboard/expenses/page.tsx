@@ -21,15 +21,15 @@ export default async function Expenses({ searchParams }: { searchParams: Promise
         <div className="md:col-span-2">
           <Card title="Changes from the previous period">
             {changes.length ? (
-              <table className="w-full text-sm"><thead><tr className="text-left text-slate-500"><th>Category</th><th className="text-right">Before</th><th className="text-right">Now</th><th className="text-right">Change</th></tr></thead>
+              <table className="w-full text-sm"><thead><tr className="text-left text-[var(--muted)]"><th>Category</th><th className="text-right">Before</th><th className="text-right">Now</th><th className="text-right">Change</th></tr></thead>
                 <tbody>{changes.map((c) => <tr key={c.key} className="border-t"><td className="py-1">{c.label}</td><td className="text-right tabular-nums">{inr(c.beforeMinor)}</td><td className="text-right tabular-nums">{inr(c.nowMinor)}</td><td className="text-right tabular-nums">{c.changePct === null ? "new" : `${c.changePct > 0 ? "+" : ""}${c.changePct}%`}</td></tr>)}</tbody></table>
-            ) : <p className="text-sm text-slate-500">Nothing to compare yet.</p>}
+            ) : <p className="text-sm text-[var(--muted)]">Nothing to compare yet.</p>}
           </Card>
         </div>
         <div className="md:col-span-2">
           <Card title={`Entries (${spend.length})`}>
             <div className="overflow-x-auto"><table className="w-full text-sm"><tbody>
-              {spend.slice(0, 100).map((r) => <tr key={r.id} className="border-t"><td className="py-1 pr-3 text-slate-500">{r.date}</td><td className="pr-3">{r.description ? `${r.description} · ` : ""}<span className={r.description ? "text-slate-500" : ""}>{r.categoryName ?? r.type}</span>{r.partyName ? ` · ${r.partyName}` : ""}</td><td className="text-right tabular-nums">{inr(r.amountMinor)}</td></tr>)}
+              {spend.slice(0, 100).map((r) => <tr key={r.id} className="border-t"><td className="py-1 pr-3 text-[var(--muted)]">{r.date}</td><td className="pr-3">{r.description ? `${r.description} · ` : ""}<span className={r.description ? "text-[var(--muted)]" : ""}>{r.categoryName ?? r.type}</span>{r.partyName ? ` · ${r.partyName}` : ""}</td><td className="text-right tabular-nums">{inr(r.amountMinor)}</td></tr>)}
             </tbody></table></div>
           </Card>
         </div>

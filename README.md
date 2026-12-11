@@ -103,3 +103,9 @@ A new number gets a business immediately (type `other`, with the broad expense c
 ## Adding people from WhatsApp
 
 Owner-only: Menu → "Budgets, repeats, team" → **Add / manage people**. Tap **Add a person**, pick a role (Staff / Accountant / Manager, with one line on what each can do), then type `Ravi 9876543210`. The person is added at once and the owner gets a tap-to-send `wa.me` invite link (no Meta template needed); the helper only has to send "hi" once to the shop's number. Tapping a person offers **Change role** and **Remove** (removal keeps their old entries; they can be added back). The owner cannot be removed or changed, and nobody can promote themselves. Set `WHATSAPP_DISPLAY_NUMBER` (the shop-facing number, e.g. 9198xxxxxxxx) so the invite text includes a link to the bot.
+
+## Dashboard: paper-ledger, phone-first
+
+The dashboard is a khata book in the phone: faint ruled pages, a red margin line, pen-blue ink, a kraft cover and bookmark tabs at the thumb (Hisaab · Entries · Udhaar · Aur) with a floating **✎ Likho** button. Every screen is designed for a phone first and scales up to a centred page on larger screens.
+
+It is interactive for everything WhatsApp can do, because it talks to the **same engine** (`runEngine` server action → `handleMessage`): the Likho page is a chat (type entries or questions in any language, tap the replies), and buttons on Entries (change category, mark UPI, undo), Udhaar (remind via WhatsApp link, got payment, I paid, new udhaar, remind all overdue, statement) and Aur (budgets, monthly repeats, team add/change/remove, language, undo last) open the same flows in a bottom sheet. Roles, PIN step-up, validation and the audit trail are the engine's, so the web can never do more than WhatsApp can. Photos of bills and voice notes remain WhatsApp-only. Web requests are rate-limited per member.

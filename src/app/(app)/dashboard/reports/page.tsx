@@ -9,7 +9,7 @@ export default async function Reports({ searchParams }: { searchParams: Promise<
   const view = await viewFor(s, sp);
   const sum = summarize(await rowsFor(s, view.period));
   const qs = sp.from && sp.to ? `from=${view.period.from}&to=${view.period.to}` : `p=${view.period.key === "custom" ? "this_month" : view.period.key}`;
-  const btn = "rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50";
+  const btn = "rounded-lg border border-[var(--rule)] bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50";
   return (
     <>
       <h1 className="mb-4 text-2xl font-bold">Reports</h1>

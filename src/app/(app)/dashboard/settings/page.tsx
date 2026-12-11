@@ -57,7 +57,7 @@ export default async function Settings({ searchParams }: { searchParams: Promise
   const s = await requireSession();
   const sp = await searchParams;
   const [biz, members] = await Promise.all([rawDb.business.findUnique({ where: { id: s.businessId } }), s.db.member.findMany({ where: { active: true }, orderBy: { createdAt: "asc" } })]);
-  const input = "rounded border border-slate-300 px-2 py-1.5 text-sm";
+  const input = "rounded border border-[var(--rule)] px-2 py-1.5 text-sm";
   const note = sp.e ? MSG[sp.e] : sp.ok ? MSG[sp.ok] : null;
   return (
     <div className="space-y-4">
@@ -69,13 +69,13 @@ export default async function Settings({ searchParams }: { searchParams: Promise
             <option value="">Same as the language I write in</option>
             <option value="en">English</option><option value="hi">हिन्दी</option><option value="kn">ಕನ್ನಡ</option><option value="te">తెలుగు</option><option value="ml">മലയാളം</option>
           </select>
-          {can(s.role, "settings") && <button className="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Save</button>}
+          {can(s.role, "settings") && <button className="rounded bg-[var(--ink)] px-3 py-1.5 text-sm text-white">Save</button>}
         </form>
       </Card>
       <Card title="Team" note="Staff can record entries and see today's numbers. Accountants and managers see reports. Only the owner records personal money movements.">
         <ul className="divide-y text-sm">
           {members.map((m) => (
-            <li key={m.id} className="flex items-center justify-between py-2"><span>{m.name} <span className="text-slate-500">· {m.role.toLowerCase()}</span></span>
+            <li key={m.id} className="flex items-center justify-between py-2"><span>{m.name} <span className="text-[var(--muted)]">· {m.role.toLowerCase()}</span></span>
               {can(s.role, "members") && m.id !== s.memberId && <form action={removeStaff}><input type="hidden" name="id" value={m.id} /><button className="text-red-700 underline">Remove</button></form>}
             </li>
           ))}
@@ -84,14 +84,14 @@ export default async function Settings({ searchParams }: { searchParams: Promise
           <form action={addStaff} className="mt-3 flex flex-wrap gap-2">
             <input name="name" placeholder="Name" className={input} required /><input name="phone" placeholder="WhatsApp number" type="tel" className={input} required />
             <select name="role" className={input}><option value="STAFF">Staff</option><option value="ACCOUNTANT">Accountant</option><option value="MANAGER">Manager</option></select>
-            <button className="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Add</button>
+            <button className="rounded bg-[var(--ink)] px-3 py-1.5 text-sm text-white">Add</button>
           </form>
         )}
       </Card>
       {s.role === "OWNER" && (
         <>
           <Card title="Your data" note="Everything we hold about this business, as one file.">
-            <a className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50" href="/api/export?format=json">Download all my data (JSON)</a>
+            <a className="rounded-lg border border-[var(--rule)] bg-white px-4 py-2 text-sm font-medium hover:bg-slate-50" href="/api/export?format=json">Download all my data (JSON)</a>
           </Card>
           <Card title="Delete this business" note="Permanent. Removes every entry, person, document and message for this business. The database keeps only a note that a deletion happened.">
             <form action={destroy} className="flex flex-wrap gap-2">

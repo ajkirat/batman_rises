@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { requireSession } from "@/lib/session";
 import { viewFor, rowsFor } from "@/lib/dashboard";
 import { byDay, summarize, spendByCategory, salesBySource } from "@/lib/engine/analytics";
@@ -15,26 +16,25 @@ export default async function Overview({ searchParams }: { searchParams: Promise
   const unpaid = parties.filter((p) => p.payableMinor > 0).reduce((x, p) => x + p.payableMinor, 0);
   return (
     <>
-      <h1 className="mb-1 text-2xl font-bold">Overview</h1>
-      <p className="mb-4 text-sm text-slate-500">{view.period.from} to {view.period.to}</p>
+      <h1 className="serif text-2xl font-bold text-[var(--ink)]">Hisaab</h1>
+      <p className="mb-3 text-sm text-[var(--muted)]">{view.period.from} to {view.period.to}</p>
       <PeriodPicker view={view} path="/dashboard" />
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3">
         <Stat label="Sales" value={inr(now.sales)} sub={vs(now.sales, before.sales)} tone="good" />
-        <Stat label="Spending" value={inr(now.totalSpend)} sub={vs(now.totalSpend, before.totalSpend)} />
-        <Stat label="Net difference (estimate)" value={inr(now.net)} sub="Not profit" tone={now.net < 0 ? "bad" : undefined} />
+        <Stat label="Spending" value={inr(now.totalSpend)} sub={vs(now.totalSpend, before.totalSpend)} tone="bad" />
+        <div className="col-span-2"><Stat label="Net difference (estimate, not profit)" value={inr(now.net)} tone={now.net < 0 ? "bad" : undefined} /></div>
         <Stat label="Cash in hand (books)" value={inr(bal.cashMinor)} sub={`Bank ${inr(bal.bankMinor)}`} />
-        <Stat label="Customers owe you" value={inr(bal.receivableMinor)} />
+        <Link href="/dashboard/udhaar" className="block"><Stat label="Customers owe you" value={inr(bal.receivableMinor)} sub="Tap to open udhaar" /></Link>
         <Stat label="You owe suppliers" value={inr(unpaid)} />
         <Stat label="Owner took out" value={inr(rows.filter((r) => r.type === "OWNER_WITHDRAWAL").reduce((x, r) => x + r.amountMinor, 0))} sub="Not counted as spending" />
-        <Stat label="Entries" value={String(rows.length)} />
       </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
-        <div className="md:col-span-2"><Card title="Day by day"><DayChart points={byDay(rows, view.period.from, view.period.to)} /></Card></div>
-        <Card title="Where the money went"><Bars items={spendByCategory(rows)} color="#d97706" /></Card>
-        <Card title="Where sales came from"><Bars items={salesBySource(rows)} /></Card>
-        {ins.length > 0 && <div className="md:col-span-2"><Card title="Worth a look">{ins.slice(0, 4).map((i, k) => <p key={k} className="py-1 text-sm">• {renderInsight(i, "en")}</p>)}</Card></div>}
+      <div className="mt-4 space-y-4">
+        <Card title="Day by day"><DayChart points={byDay(rows, view.period.from, view.period.to)} /></Card>
+        <Card title="Kahan gaya paisa (where the money went)"><Bars items={spendByCategory(rows)} /><Link href="/dashboard/expenses" className="mt-3 inline-block text-sm font-bold text-[var(--ink)] underline">Spending analysis</Link></Card>
+        <Card title="Where sales came from"><Bars items={salesBySource(rows)} /><Link href="/dashboard/income" className="mt-3 inline-block text-sm font-bold text-[var(--ink)] underline">Sales analysis</Link></Card>
+        {ins.length > 0 && <Card title="Worth a look">{ins.slice(0, 4).map((i, k) => <p key={k} className="row-rule py-2 text-sm">• {renderInsight(i, "en")}</p>)}</Card>}
       </div>
-      <p className="mt-4 text-xs text-slate-500">{NOT_PROFIT}</p>
+      <p className="mt-4 text-xs text-[var(--muted)]">{NOT_PROFIT}</p>
     </>
   );
 }
