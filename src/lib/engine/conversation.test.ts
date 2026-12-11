@@ -476,3 +476,160 @@ describe.skipIf(!up)("udhaar flow (taps)", () => {
     expect(all(await tap(staffPhone, "a:udhaar"))).toMatch(/owner|role/i);
   });
 });
+
+describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
+  const englishShop = async () => {
+    const b = await newBusiness("tea_shop");
+    await b.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
+    return b;
+  };
+  const rowsOf = (r: OutMsg[]) => r.find((x) => x.list)!.list!.rows;
+  const idOf = (r: OutMsg[], title: RegExp) => [...(r.flatMap((x) => x.buttons ?? [])), ...(r.flatMap((x) => x.list?.rows ?? []))].find((b) => title.test(b.title))!.id;
+  const newBudget = async (phone: string, rowTitle: RegExp, amount: string) => {
+    const pick = await tap(phone, "a:bnew:0");
+    const ask = await tap(phone, idOf(pick, rowTitle));
+    expect(all(ask)).toMatch(/Monthly budget/);
+    return send(phone, amount);
+  };
+
+  it("the menu opens Budgets and Monthly repeats", async () => {
+    const { phone } = await englishShop();
+    const menu = await tap(phone, "a:menu");
+    expect(rowsOf(menu).length).toBeLessThanOrEqual(10);
+    const plan = await tap(phone, rowsOf(menu).find((r) => r.id === "a:plan")!.id);
+    expect(rowsOf(plan).map((r) => r.id)).toEqual(["a:budgets", "a:recs"]);
+  });
+
+  it("a budget is set by tapping a category and typing only the amount", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "milk 600");
+    const r = await newBudget(phone, /Milk/i, "₹5,000");
+    expect(all(r)).toMatch(/₹5,000 a month/);
+    expect(all(r)).toContain("₹600");
+    const b = await db.budget.findMany();
+    expect(b).toHaveLength(1);
+    expect(b[0].limitMinor).toBe(500000);
+    const list = await tap(phone, "a:budgets");
+    expect(rowsOf(list)[0].description).toMatch(/₹600 of ₹5,000 · 12%/);
+  });
+
+  it("a word that is not an amount is a new message, not a budget", async () => {
+    const { phone, db } = await englishShop();
+    const pick = await tap(phone, "a:bnew:0");
+    await tap(phone, idOf(pick, /Milk/i));
+    await send(phone, "milk 300"); // an expense, not a budget of 300
+    expect(await db.budget.count()).toBe(0);
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("warns once at 80% and once when over, never again for the same month, and not on other categories", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "milk 100");
+    await newBudget(phone, /Milk/i, "1000");
+    expect(all(await send(phone, "sugar 900"))).not.toMatch(/budget/i); // other category
+    expect(all(await send(phone, "milk 700"))).toMatch(/Heads up: Milk has used 80%/);
+    expect(all(await send(phone, "milk 10"))).not.toMatch(/budget/i); // already warned
+    expect(all(await send(phone, "milk 300"))).toMatch(/Milk is over budget this month: ₹1,110 against ₹1,000/);
+    expect(all(await send(phone, "milk 50"))).not.toMatch(/budget/i);
+  });
+
+  it("an 'All spending' budget counts every category", async () => {
+    const { phone } = await englishShop();
+    await newBudget(phone, /All spending/i, "1000");
+    expect(all(await send(phone, "milk 500, sugar 400"))).toMatch(/All spending has used 90%/);
+  });
+
+  it("change amount and remove, and staff cannot touch budgets", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "milk 100");
+    await newBudget(phone, /Milk/i, "1000");
+    const id = (await db.budget.findFirst())!.id;
+    const show = await tap(phone, `a:bshow:${id}`);
+    await tap(phone, idOf(show, /Change amount/));
+    expect(all(await send(phone, "2000"))).toMatch(/₹2,000 a month/);
+    expect((await db.budget.findFirst())!.limitMinor).toBe(200000);
+    expect(all(await tap(phone, `a:bdel:${id}`))).toMatch(/removed/);
+    expect(await db.budget.count()).toBe(0);
+    const staffPhone = `92${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    expect(all(await tap(staffPhone, "a:budgets"))).toMatch(/owner|role/i);
+  });
+
+  const addRepeat = async (phone: string, day: number) => {
+    expect(rowsOf(await tap(phone, "a:rnew:0")).length).toBeGreaterThan(5);
+    const ask = await tap(phone, "a:rset:rent");
+    expect(all(ask)).toMatch(/How much is Rent/);
+    const days = await send(phone, "15000");
+    return tap(phone, rowsOf(days).find((r) => r.id.endsWith(`:${day}`))!.id);
+  };
+
+  const dueIn = (r: OutMsg[]) => r.find((x) => /is due this month/.test(x.text))!;
+  const press = (m: OutMsg, title: RegExp) => m.buttons!.find((b) => title.test(b.title))!.id;
+
+  it("a monthly repeat is created by taps; once its day has passed it asks right away, then at most once a day, and never records on its own", async () => {
+    const { phone, db } = await englishShop();
+    const saved = await addRepeat(phone, 1); // the 1st has passed in every month we could be testing
+    expect(all(saved)).toMatch(/Rent ₹15,000 will be asked about on day 1/);
+    expect(dueIn(saved).text).toContain("Rent ₹15,000");
+    expect(await db.transaction.count()).toBe(0); // asked, not recorded
+    expect(all(await send(phone, "milk 100"))).not.toMatch(/is due this month/); // already asked today
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("a repeat whose day has not come yet stays quiet", async () => {
+    const { phone } = await englishShop();
+    const day = Number(new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(8, 10));
+    if (day >= 28) return; // nothing later in the month to test with
+    const saved = await addRepeat(phone, 28);
+    expect(all(saved)).toMatch(/day 28/);
+    expect(saved.some((x) => /is due this month/.test(x.text))).toBe(false);
+  });
+
+  it("Record it books the rent once; a double tap does not book it twice; the month is done", async () => {
+    const { phone, db } = await englishShop();
+    const due = dueIn(await addRepeat(phone, 1));
+    const go = press(due, /Record it/);
+    expect(all(await tap(phone, go))).toContain("₹15,000");
+    expect(all(await tap(phone, go))).toMatch(/already handled/);
+    expect(summarize(await loadRows(db)).totalSpend).toBe(1500000);
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("Different amount records this month's amount only; Skip records nothing", async () => {
+    const { phone, db } = await englishShop();
+    const due = dueIn(await addRepeat(phone, 1));
+    expect(all(await tap(phone, press(due, /Different/)))).toMatch(/How much is Rent this month/);
+    expect(all(await send(phone, "14500"))).toContain("₹14,500");
+    expect((await db.recurring.findFirst())!.amountMinor).toBe(1500000); // the standing amount is unchanged
+    const other = await englishShop();
+    const due2 = dueIn(await addRepeat(other.phone, 1));
+    expect(all(await tap(other.phone, press(due2, /Skip/)))).toMatch(/Skipped Rent/);
+    expect(await other.db.transaction.count()).toBe(0);
+    expect((await send(other.phone, "hi")).some((x) => /is due this month/.test(x.text))).toBe(false);
+  });
+
+  it("a repeat can be removed", async () => {
+    const { phone, db } = await englishShop();
+    await addRepeat(phone, 28);
+    const id = (await db.recurring.findFirst())!.id;
+    expect(all(await tap(phone, `a:rdel:${id}`))).toMatch(/removed/);
+    expect(await db.recurring.count()).toBe(0);
+  });
+
+  it("a repeat recorded this month counts toward a budget and can raise its warning", async () => {
+    const { phone } = await englishShop();
+    await tap(phone, "a:bset:rent");
+    await send(phone, "10000");
+    const due = dueIn(await addRepeat(phone, 1));
+    expect(all(await tap(phone, press(due, /Record it/)))).toMatch(/Rent is over budget/);
+  });
+
+  it("staff are not asked about the owner's repeats", async () => {
+    const { phone, db } = await englishShop();
+    await addRepeat(phone, 1);
+    await db.recurring.updateMany({ data: { promptedOn: null } });
+    const staffPhone = `91${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    expect((await send(staffPhone, "milk 50")).some((x) => /is due this month/.test(x.text))).toBe(false);
+  });
+});

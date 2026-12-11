@@ -8,6 +8,7 @@ import { rawDb } from "../db";
 import { todayIn, type DateStr } from "../dates";
 import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
 import { isDue, OVERDUE_DAYS, udhaarBook } from "./udhaar";
+import { budgetStatuses, newBudgetAlerts } from "./budgets";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -68,6 +69,7 @@ type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string }
 type Change = NonNullable<Interpretation["edit"]>["change"];
 type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
 type PhoneP = { phoneFor: string };
+type TypedAmountP = { budgetFor?: string; recNew?: string; recOnce?: string };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
 type Learn = { slug: string; alias: string };
@@ -126,6 +128,7 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     else if (inb.buttonId) out = [{ text: t(lang, "stale") }];
     if (out === null) out = await handleNew(env, inb);
 
+    if (!(inb.buttonId && /^a:rec/.test(inb.buttonId))) out.push(...(await dueRecurringPrompts(env)));
     if (inb.method === "VOICE" && text) out.unshift({ text: t(env.lang, "voice.heard", { text }) });
     await logOut(db, member.id, out, env.lang);
     return out;
@@ -218,6 +221,7 @@ async function answerPending(env: Env, p: { id: string; kind: string; payload: P
   switch (p.kind) {
     case "CLARIFY":
       if ((payload as { phoneFor?: string }).phoneFor) return answerPhone(env, p.id, payload as PhoneP, inb);
+      if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
       return answerClarify(env, p.id, payload as ClarifyP, a, inb);
     case "CONFIRM_TXNS": return answerConfirm(env, p.id, payload as ConfirmP, a);
     case "CONFIRM_EDIT": return answerEditPick(env, p.id, payload as EditP, a);
@@ -288,7 +292,18 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
     : ids.length === 1
     ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo_all") }, { id: `a:fix:${list}`, title: t(env.lang, "btn.fix_one") }, { id: "a:menu", title: t(env.lang, "btn.menu") }];
-  return [{ text, buttons }];
+  const out: OutMsg[] = [{ text, buttons }];
+  // Budget warnings go to whoever may see the numbers, and only for entries dated this month
+  if (can(env.member.role, "query.full")) {
+    const month = env.today.slice(0, 7);
+    const touched = saved.filter((x) => x.date.startsWith(month)).map((x) => x.categorySlug);
+    if (touched.length) {
+      for (const a of await newBudgetAlerts(env.db, env.today, touched)) {
+        out.push({ text: t(env.lang, a.kind === "over" ? "bud.over" : "bud.warn", { name: budgetName(env, a.slug), used: formatINR(a.usedMinor), limit: formatINR(a.limitMinor), pct: a.pct }) });
+      }
+    }
+  }
+  return out;
 }
 
 async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: Inbound): Promise<OutMsg[] | null> {
@@ -545,8 +560,8 @@ const menuList = (env: Env, head: string): OutMsg => ({
   list: {
     button: t(env.lang, "btn.menu"),
     rows: [
-      ...(["today", "week", "month", "top", "owe", "cash"] as const).map((k) => ({ id: `m:${k}`, title: t(env.lang, `menu.${k}` as MsgKey) })),
-      { id: "a:udhaar", title: t(env.lang, "menu.udhaar") }, { id: "a:undolast", title: t(env.lang, "menu.undo") }, { id: "a:dash", title: t(env.lang, "menu.dash") }, { id: "a:lang", title: t(env.lang, "menu.lang") },
+      ...(["today", "week", "month", "top", "cash"] as const).map((k) => ({ id: `m:${k}`, title: t(env.lang, `menu.${k}` as MsgKey) })),
+      { id: "a:plan", title: t(env.lang, "menu.plan") }, { id: "a:udhaar", title: t(env.lang, "menu.udhaar") }, { id: "a:undolast", title: t(env.lang, "menu.undo") }, { id: "a:dash", title: t(env.lang, "menu.dash") }, { id: "a:lang", title: t(env.lang, "menu.lang") },
     ],
   },
 });
@@ -562,6 +577,171 @@ async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg
   const question: Question = { kind: "amount", options: [], params: { what: who } };
   await createPending(env, "CLARIFY", { msgId: null, method: "TEXT", lang: env.lang, queue: [], current: { item: { draft, idx: 0, skip: [], asked: true }, question } } satisfies ClarifyP);
   return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
+}
+
+const budgetName = (env: Env, slug: string | null) => (slug === null ? t(env.lang, "bud.total") : categoryLabel(slug, env.ctx.cats.find((c) => c.slug === slug)?.name ?? slug, env.lang));
+
+/** A typed amount that is the WHOLE message ("5000", "₹5,000", "5k"). Anything with other words is a new message instead. */
+function onlyAmount(text: string): number | null {
+  const found = findAmounts(text);
+  if (found.length !== 1) return null;
+  const rest = text.replace(found[0].text, "").replace(/rs\.?|inr|rupees?|रुपये|रु\.?|ರೂ\.?|రూ\.?|രൂ\.?|₹|\/-/gi, "");
+  return /\p{L}/u.test(rest) || found[0].rupees <= 0 ? null : rupeesToMinor(found[0].rupees);
+}
+
+/** The owner typed an amount for a budget, a new monthly repeat, or this month's different amount. */
+async function answerTypedAmount(env: Env, pendingId: string, p: TypedAmountP, inb: Inbound): Promise<OutMsg[] | null> {
+  const minor = onlyAmount(inb.text?.trim() ?? "");
+  if (minor === null) return null;
+  if (!(await claim(env, pendingId))) return [{ text: t(env.lang, "stale") }];
+  const lang = env.lang;
+  const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  if (p.budgetFor) {
+    const slug = p.budgetFor === "total" ? null : p.budgetFor;
+    const existing = await env.db.budget.findFirst({ where: { categorySlug: slug } });
+    const b = existing ? await env.db.budget.update({ where: { id: existing.id }, data: { limitMinor: minor } }) : await env.db.budget.create({ data: { businessId: "", categorySlug: slug, limitMinor: minor } });
+    await audit(env.db, env.actor, existing ? "budget.changed" : "budget.created", "Budget", b.id, existing ? { limitMinor: existing.limitMinor } : null, { categorySlug: slug, limitMinor: minor });
+    const st = (await budgetStatuses(env.db, env.today)).find((x) => x.id === b.id)!;
+    return [{ text: t(lang, "bud.saved", { name: budgetName(env, slug), limit: formatINR(minor), used: formatINR(st.usedMinor), pct: st.pct }), buttons: [menuBtn] }];
+  }
+  if (p.recNew) {
+    const days = [1, 5, 10, 15, 20, 25, 28];
+    return [{ text: t(lang, "rec.ask_day"), list: { button: t(lang, "btn.choose"), rows: days.map((d) => ({ id: `a:rday:${p.recNew}:${minor}:${d}`, title: t(lang, "rec.day", { n: d }) })) } }];
+  }
+  const rec = await env.db.recurring.findFirst({ where: { id: p.recOnce } });
+  if (!rec) return [{ text: t(lang, "stale") }];
+  return recordRecurring(env, rec, minor);
+}
+
+type RecRow = { id: string; categorySlug: string; type: string; amountMinor: number; dayOfMonth: number; partyName: string | null; paymentMode: string | null; lastPeriod: string | null };
+
+/** Records one month of a repeat through the normal validator, and marks the month as handled first so a double tap cannot record it twice. */
+async function recordRecurring(env: Env, rec: RecRow, amountMinor: number): Promise<OutMsg[]> {
+  const month = env.today.slice(0, 7);
+  const claimed = await env.db.recurring.updateMany({ where: { id: rec.id, OR: [{ lastPeriod: null }, { lastPeriod: { not: month } }] }, data: { lastPeriod: month } });
+  if (claimed.count === 0) return [{ text: t(env.lang, "rec.done_already", { name: budgetName(env, rec.categorySlug) }), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+  const date = `${month}-${String(Math.min(rec.dayOfMonth, Number(env.today.slice(8)))).padStart(2, "0")}`;
+  const draft: Draft = { ...blankDraft(), type: rec.type as TxnType, amount: amountMinor / 100, category: rec.categorySlug, party: rec.partyName, date, paymentMode: (rec.paymentMode as PaymentMode | null) ?? null, confidence: 0.95 };
+  return runBatch(env, { msgId: null, method: "TEXT", lang: env.lang, queue: [{ draft, idx: 0, skip: [], asked: true }] });
+}
+
+/** Monthly repeats that are due: asked at most once a day, never recorded without a tap. */
+async function dueRecurringPrompts(env: Env): Promise<OutMsg[]> {
+  if (!can(env.member.role, "query.full")) return [];
+  const month = env.today.slice(0, 7);
+  const dayNow = Number(env.today.slice(8));
+  const recs = (await env.db.recurring.findMany({ where: { dayOfMonth: { lte: dayNow }, AND: [{ OR: [{ lastPeriod: null }, { lastPeriod: { not: month } }] }, { OR: [{ promptedOn: null }, { promptedOn: { not: env.today } }] }] }, orderBy: { dayOfMonth: "asc" }, take: 2 }));
+  const out: OutMsg[] = [];
+  for (const r of recs) {
+    await env.db.recurring.update({ where: { id: r.id }, data: { promptedOn: env.today } });
+    out.push({
+      text: t(env.lang, "rec.due", { name: budgetName(env, r.categorySlug), amt: formatINR(r.amountMinor), day: r.dayOfMonth }),
+      buttons: [{ id: `a:recgo:${r.id}`, title: t(env.lang, "btn.rec_go") }, { id: `a:recamt:${r.id}`, title: t(env.lang, "btn.rec_other") }, { id: `a:recskip:${r.id}`, title: t(env.lang, "btn.rec_skip") }],
+    });
+  }
+  return out;
+}
+
+/** Budgets and monthly repeats, all by tapping; only an amount is ever typed. */
+async function handlePlan(env: Env, verb: string, arg: string | undefined, arg2: string | undefined, arg3: string | undefined): Promise<OutMsg[]> {
+  const lang = env.lang;
+  if (!can(env.member.role, "query.full")) return [{ text: t(lang, "perm.denied") }];
+  const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  const trunc = (x: string, n = 24) => Array.from(x).slice(0, n).join("");
+  const slugOk = (slug: string | undefined) => !!slug && env.ctx.cats.some((c) => c.slug === slug && c.kind !== "INCOME");
+
+  const catList = async (page: number, text: string, pick: (slug: string) => string, more: (p: number) => string, first?: { id: string; title: string }): Promise<OutMsg[]> => {
+    const cats = await env.db.category.findMany({ where: { archived: false, kind: { in: ["STOCK", "OPERATING"] } }, include: { _count: { select: { txns: true } } } });
+    cats.sort((x, y) => y._count.txns - x._count.txns || x.name.localeCompare(y.name));
+    const all = [...(first ? [first] : []), ...cats.map((c) => ({ id: pick(c.slug), title: trunc(categoryLabel(c.slug, c.name, lang)) }))];
+    const rows = all.slice(page * 9, page * 9 + 9);
+    if (all.length > (page + 1) * 9) rows.push({ id: more(page + 1), title: t(lang, "btn.more") });
+    return [{ text, list: { button: t(lang, "btn.choose"), rows } }];
+  };
+
+  switch (verb) {
+    case "plan":
+      return [{ text: t(lang, "plan.head"), list: { button: t(lang, "btn.choose"), rows: [{ id: "a:budgets", title: t(lang, "plan.budgets") }, { id: "a:recs", title: t(lang, "plan.recurring") }] } }];
+
+    case "budgets": {
+      const sts = await budgetStatuses(env.db, env.today);
+      if (!sts.length) return [{ text: t(lang, "bud.none"), buttons: [{ id: "a:bnew:0", title: t(lang, "btn.new_budget") }, menuBtn] }];
+      const rows = sts.slice(0, 9).map((b) => ({ id: `a:bshow:${b.id}`, title: trunc(budgetName(env, b.slug)), description: t(lang, "bud.row", { used: formatINR(b.usedMinor), limit: formatINR(b.limitMinor), pct: b.pct }) }));
+      rows.push({ id: "a:bnew:0", title: t(lang, "btn.new_budget"), description: "" });
+      return [{ text: t(lang, "bud.head"), list: { button: t(lang, "btn.choose"), rows: rows.map((r) => (r.description ? r : { id: r.id, title: r.title })) } }];
+    }
+    case "bnew": {
+      const page = Math.max(0, Number(arg) || 0);
+      return catList(page, t(lang, "bud.pick"), (slug) => `a:bset:${slug}`, (p) => `a:bnew:${p}`, page === 0 ? { id: "a:bset:total", title: t(lang, "bud.total") } : undefined);
+    }
+    case "bset": {
+      if (arg !== "total" && !slugOk(arg)) return [{ text: t(lang, "stale") }];
+      await createPending(env, "CLARIFY", { budgetFor: arg } satisfies TypedAmountP);
+      return [{ text: t(lang, "bud.ask", { name: budgetName(env, arg === "total" ? null : arg!) }) }];
+    }
+    case "bshow": {
+      const b = (await budgetStatuses(env.db, env.today)).find((x) => x.id === arg);
+      if (!b) return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "bud.detail", { name: budgetName(env, b.slug), used: formatINR(b.usedMinor), limit: formatINR(b.limitMinor), pct: b.pct }), buttons: [{ id: `a:bset:${b.slug ?? "total"}`, title: t(lang, "btn.change_amt") }, { id: `a:bdel:${b.id}`, title: t(lang, "btn.remove") }, menuBtn] }];
+    }
+    case "bdel": {
+      const b = await env.db.budget.findFirst({ where: { id: arg } });
+      if (!b) return [{ text: t(lang, "stale") }];
+      await env.db.budget.delete({ where: { id: b.id } });
+      await audit(env.db, env.actor, "budget.removed", "Budget", b.id, { categorySlug: b.categorySlug, limitMinor: b.limitMinor }, null);
+      return [{ text: t(lang, "bud.removed", { name: budgetName(env, b.categorySlug) }), buttons: [{ id: "a:budgets", title: t(lang, "plan.budgets") }, menuBtn] }];
+    }
+
+    case "recs": {
+      const recs = await env.db.recurring.findMany({ orderBy: { dayOfMonth: "asc" } });
+      if (!recs.length) return [{ text: t(lang, "rec.none"), buttons: [{ id: "a:rnew:0", title: t(lang, "btn.new_rec") }, menuBtn] }];
+      const rows: { id: string; title: string; description?: string }[] = recs.slice(0, 9).map((r) => ({ id: `a:rshow:${r.id}`, title: trunc(budgetName(env, r.categorySlug)), description: t(lang, "rec.row", { amt: formatINR(r.amountMinor), day: r.dayOfMonth }) }));
+      rows.push({ id: "a:rnew:0", title: t(lang, "btn.new_rec") });
+      return [{ text: t(lang, "rec.head"), list: { button: t(lang, "btn.choose"), rows } }];
+    }
+    case "rnew":
+      return catList(Math.max(0, Number(arg) || 0), t(lang, "rec.pick"), (slug) => `a:rset:${slug}`, (p) => `a:rnew:${p}`);
+    case "rset": {
+      if (!slugOk(arg)) return [{ text: t(lang, "stale") }];
+      await createPending(env, "CLARIFY", { recNew: arg } satisfies TypedAmountP);
+      return [{ text: t(lang, "rec.ask", { name: budgetName(env, arg!) }) }];
+    }
+    case "rday": {
+      const minor = Number(arg2), day = Number(arg3);
+      if (!slugOk(arg) || !Number.isInteger(minor) || minor <= 0 || !Number.isInteger(day) || day < 1 || day > 28) return [{ text: t(lang, "stale") }];
+      const cat = env.ctx.cats.find((c) => c.slug === arg)!;
+      const r = await env.db.recurring.create({ data: { businessId: "", categorySlug: arg!, type: cat.kind === "STOCK" ? "PURCHASE" : "EXPENSE", amountMinor: minor, dayOfMonth: day } });
+      await audit(env.db, env.actor, "recurring.created", "Recurring", r.id, null, { categorySlug: arg, amountMinor: minor, dayOfMonth: day });
+      return [{ text: t(lang, "rec.saved", { name: budgetName(env, arg!), amt: formatINR(minor), day }), buttons: [{ id: "a:recs", title: t(lang, "plan.recurring") }, menuBtn] }];
+    }
+    case "rshow": {
+      const r = await env.db.recurring.findFirst({ where: { id: arg } });
+      if (!r) return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "rec.detail", { name: budgetName(env, r.categorySlug), amt: formatINR(r.amountMinor), day: r.dayOfMonth }), buttons: [{ id: `a:rdel:${r.id}`, title: t(lang, "btn.remove") }, menuBtn] }];
+    }
+    case "rdel": {
+      const r = await env.db.recurring.findFirst({ where: { id: arg } });
+      if (!r) return [{ text: t(lang, "stale") }];
+      await env.db.recurring.delete({ where: { id: r.id } });
+      await audit(env.db, env.actor, "recurring.removed", "Recurring", r.id, { categorySlug: r.categorySlug, amountMinor: r.amountMinor }, null);
+      return [{ text: t(lang, "rec.removed", { name: budgetName(env, r.categorySlug) }), buttons: [{ id: "a:recs", title: t(lang, "plan.recurring") }, menuBtn] }];
+    }
+
+    case "recgo": case "recskip": case "recamt": {
+      const r = await env.db.recurring.findFirst({ where: { id: arg } });
+      if (!r) return [{ text: t(lang, "stale") }];
+      const name = budgetName(env, r.categorySlug);
+      if (r.lastPeriod === env.today.slice(0, 7)) return [{ text: t(lang, "rec.done_already", { name }), buttons: [menuBtn] }];
+      if (verb === "recgo") return recordRecurring(env, r, r.amountMinor);
+      if (verb === "recskip") {
+        await env.db.recurring.update({ where: { id: r.id }, data: { lastPeriod: env.today.slice(0, 7) } });
+        return [{ text: t(lang, "rec.skipped", { name }), buttons: [menuBtn] }];
+      }
+      await createPending(env, "CLARIFY", { recOnce: r.id } satisfies TypedAmountP);
+      return [{ text: t(lang, "rec.ask_other", { name }) }];
+    }
+    default: return [{ text: t(lang, "stale") }];
+  }
 }
 
 /** A tap-to-send link: opens the customer's chat on the owner's own WhatsApp with the reminder typed in. The owner presses Send, so no Meta template is needed. */
@@ -671,7 +851,7 @@ async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2
 }
 
 async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
-  const [kind, verb, arg, arg2] = id.split(":");
+  const [kind, verb, arg, arg2, arg3] = id.split(":");
   const lang = env.lang;
   const role = env.member.role;
   const mine = async (txnId: string) => {
@@ -687,6 +867,8 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   }
   switch (verb) {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
+    case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":
+      return handlePlan(env, verb, arg, arg2, arg3);
     case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "remindall": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
     case "mode": {
       const f = await mine(arg);

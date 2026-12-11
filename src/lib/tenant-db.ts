@@ -8,7 +8,7 @@ import type { PrismaClient } from "@/generated/prisma/client";
  * adds `businessId = id` to every read, update and delete and stamps it on every create. Handing a query another business's id, or
  * omitting it, is not possible through this client, so one tenant can never see or change another's data.
  */
-const TENANT_MODELS = new Set(["Member", "Category", "Party", "Transaction", "Posting", "Document", "PendingAction", "Message", "AuditLog", "ScheduledSend", "CashCount"]);
+const TENANT_MODELS = new Set(["Member", "Category", "Party", "Transaction", "Posting", "Document", "PendingAction", "Message", "AuditLog", "ScheduledSend", "CashCount", "Budget", "BudgetAlert", "Recurring"]);
 
 export class TenantViolation extends Error {}
 

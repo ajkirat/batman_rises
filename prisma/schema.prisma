@@ -148,6 +148,8 @@ model Business {
   messages    Message[]
   audit       AuditLog[]
   sends       ScheduledSend[]
+  budgets     Budget[]
+  recurrings  Recurring[]
   cashCounts  CashCount[]
 }
 
@@ -411,4 +413,49 @@ model OnboardingSession {
   language  String?
   profile   String?
   expiresAt DateTime
+}
+
+// A monthly spending limit: for one category, or for all spending when categorySlug is null.
+model Budget {
+  id           String   @id @default(cuid())
+  businessId   String
+  business     Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  categorySlug String?
+  limitMinor   Int
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  alerts       BudgetAlert[]
+
+  @@index([businessId])
+}
+
+// Each warning (80% or over 100%) is sent once per budget per month.
+model BudgetAlert {
+  id         String   @id @default(cuid())
+  businessId String
+  budgetId   String
+  budget     Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  periodKey  String // 2026-12
+  level      Int // 80 or 100
+  sentAt     DateTime @default(now())
+
+  @@unique([budgetId, periodKey, level])
+}
+
+// A monthly expense (rent, salary...). It never records by itself: on or after the due day the owner is asked, and one tap records it.
+model Recurring {
+  id           String   @id @default(cuid())
+  businessId   String
+  business     Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  categorySlug String
+  type         String // EXPENSE, PURCHASE or EMPLOYEE_SALARY
+  amountMinor  Int
+  dayOfMonth   Int // 1..28
+  partyName    String?
+  paymentMode  String?
+  lastPeriod   String? // month (2026-12) already recorded or skipped
+  promptedOn   String? // date we last asked, so we ask at most once a day
+  createdAt    DateTime @default(now())
+
+  @@index([businessId])
 }
