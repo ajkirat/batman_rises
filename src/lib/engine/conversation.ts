@@ -5,11 +5,12 @@ import { Prisma } from "@/generated/prisma/client";
 import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catalog";
 import { decrypt, encrypt, hashPin, normalizePhone, phoneHash, verifyPin, waNumber } from "../crypto";
 import { rawDb } from "../db";
-import { todayIn, type DateStr } from "../dates";
+import { endOfMonth, startOfMonth, todayIn, type DateStr } from "../dates";
 import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
 import { isDue, OVERDUE_DAYS, udhaarBook } from "./udhaar";
+import { spendByCategory } from "./analytics";
 import { budgetStatuses, newBudgetAlerts } from "./budgets";
-import { clarifyTip, coachOf, featureTip, markUsed, undoStruggle, type Coach, type Feature } from "./coach";
+import { clarifyTip, coachOf, featureTip, learn, markUsed, undoStruggle, type Coach, type Feature, type Signals } from "./coach";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -313,7 +314,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
       }
     }
   }
-  out.push(...(await tipAfterRecording(env, batch)));
+  out.push(...(await tipAfterRecording(env, batch, saved)));
   return out;
 }
 
@@ -533,7 +534,7 @@ async function execUndo(env: Env, txnId: string, more: string[] = []): Promise<O
   } else {
     const u = undoStruggle(c, env.now.getTime(), env.today);
     await setCoach(env, u.next);
-    if (u.offer) out.push({ text: t(env.lang, "undo.offer"), buttons: [{ id: "a:howto", title: t(env.lang, "btn.howto_yes") }, { id: "a:notips", title: t(env.lang, "btn.no_thanks") }] });
+    if (u.offer) out.push({ text: t(env.lang, "undo.offer"), buttons: [{ id: "a:howto", title: t(env.lang, "btn.howto_yes") }, { id: "a:menu", title: t(env.lang, "btn.no_thanks") }] });
   }
   return out;
 }
@@ -600,33 +601,54 @@ async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg
   return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
 }
 
-// Gentle guidance (engine/coach.ts): saved on the member, never more than one tip a day
+// Gentle guidance (engine/coach.ts): it learns from what happens after a tip, and is saved on the member
 const getCoach = (env: Env): Coach => coachOf((env.member as { coach?: unknown }).coach);
 async function setCoach(env: Env, c: Coach) {
   (env.member as { coach?: unknown }).coach = c;
   await env.db.member.update({ where: { id: env.member.id }, data: { coach: c as unknown as Prisma.InputJsonValue } });
 }
-const stopTipsBtn = (env: Env) => ({ id: "a:notips", title: t(env.lang, "btn.stop_tips") });
+const signupDays = (env: Env) => Math.max(0, Math.floor((env.now.getTime() - (env.member as { createdAt: Date }).createdAt.getTime()) / 86_400_000));
 async function useFeature(env: Env, f: Feature) {
-  const next = markUsed(getCoach(env), f);
+  const next = markUsed(getCoach(env), f, signupDays(env));
   if (next) await setCoach(env, next);
 }
 
-/** After something was recorded: at most one soft tip, and only when it is likely to help. */
-async function tipAfterRecording(env: Env, batch: Batch): Promise<OutMsg[]> {
-  const c = getCoach(env);
-  const ct = batch.asked?.length ? clarifyTip(c, batch.asked, env.today) : null;
+/** What this person actually does, so the feature tip fits them: do they give credit, and do they keep buying the same things? */
+async function coachSignals(env: Env): Promise<Signals> {
+  const credit = (await env.db.transaction.count({ where: { type: { in: ["CREDIT_GIVEN", "CREDIT_RECEIVED", "CUSTOMER_PAYMENT", "SUPPLIER_PAYMENT"] } } })) > 0;
+  const month = await loadRows(env.db, { from: startOfMonth(env.today), to: endOfMonth(env.today) });
+  return { credit, repeatedCategory: spendByCategory(month).some((x) => x.count >= 4) };
+}
+
+/** After something was recorded: learn from it, and at most one soft tip, only when it is likely to help this person. */
+async function tipAfterRecording(env: Env, batch: Batch, saved: SavedItem[]): Promise<OutMsg[]> {
+  const before = getCoach(env);
+  if (before.tour === "undo") return []; // the walk-through is running
+  const sd = signupDays(env);
+  const c = learn(before, batch.asked ?? [], sd);
+  const first = saved[0];
+  const example: Record<string, string | number> = {
+    amt: first ? Math.round(first.amountMinor / 100) : 500,
+    item: first?.categorySlug && first.categoryName ? categoryLabel(first.categorySlug, first.categoryName, env.lang) : first?.description ?? "milk",
+    name: first?.partyName ?? "Ramesh",
+  };
+  const ct = batch.asked?.length ? clarifyTip(c, batch.asked, env.today, sd) : null;
   if (ct) {
     await setCoach(env, ct.next);
-    return [{ text: t(env.lang, `tip.${ct.key}` as MsgKey), buttons: [stopTipsBtn(env)] }];
+    return [{ text: t(env.lang, `tip.${ct.key}` as MsgKey, example) }];
   }
-  if (c.off || c.lastTipOn === env.today || c.tour === "undo") return [];
-  const entries = await env.db.transaction.count();
-  const ft = featureTip(c, { today: env.today, daysSinceSignup: Math.floor((env.now.getTime() - (env.member as { createdAt: Date }).createdAt.getTime()) / 86_400_000), entries });
-  if (!ft) return [];
+  let ft: ReturnType<typeof featureTip> = null;
+  if (c.lastTipOn !== env.today) {
+    const entries = await env.db.transaction.count();
+    if (entries >= 3) ft = featureTip(c, { today: env.today, signupDays: sd, entries, signals: await coachSignals(env) });
+  }
+  if (!ft) {
+    if (JSON.stringify(c) !== JSON.stringify(before)) await setCoach(env, c);
+    return [];
+  }
   await setCoach(env, ft.next);
   const tryBtn = ft.feature === "udhaar" ? [{ id: "a:udhaar", title: t(env.lang, "menu.udhaar") }] : ft.feature === "plan" ? [{ id: "a:plan", title: t(env.lang, "menu.plan") }] : [];
-  return [{ text: t(env.lang, `tipf.${ft.feature}` as MsgKey), buttons: [...tryBtn, stopTipsBtn(env)] }];
+  return [{ text: t(env.lang, `tipf.${ft.feature}` as MsgKey), ...(tryBtn.length ? { buttons: tryBtn } : {}) }];
 }
 
 const budgetName = (env: Env, slug: string | null) => (slug === null ? t(env.lang, "bud.total") : categoryLabel(slug, env.ctx.cats.find((c) => c.slug === slug)?.name ?? slug, env.lang));
@@ -938,7 +960,6 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   }
   switch (verb) {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
-    case "notips": { await setCoach(env, { ...getCoach(env), off: true }); return [{ text: t(lang, "tips.off"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }]; }
     case "howto": return [{ text: t(lang, "howto.examples"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }];
     case "tour": return handleTour(env, arg);
     case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":

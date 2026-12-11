@@ -734,28 +734,36 @@ describe.skipIf(!up)("soft coaching", () => {
     await b.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
     return b;
   };
+  type Db = Awaited<ReturnType<typeof englishShop>>["db"];
   const rowsOf = (r: OutMsg[]) => r.find((x) => x.list)!.list!.rows;
-  const coachOf = async (db: Awaited<ReturnType<typeof englishShop>>["db"]) => ((await db.member.findFirst())!.coach ?? {}) as Record<string, unknown>;
-  // pretend the last tip was long ago, keeping everything else the person has seen
-  const resetDay = async (db: Awaited<ReturnType<typeof englishShop>>["db"]) => {
+  const coachOf = async (db: Db) => ((await db.member.findFirst())!.coach ?? {}) as Record<string, any>;
+  // pretend N days have passed since the last tips, keeping everything else the person has seen
+  const ageDays = async (db: Db, days: number) => {
     const m = await db.member.findFirst();
-    await db.member.update({ where: { id: m!.id }, data: { coach: { ...((m!.coach ?? {}) as object), lastTipOn: "2000-01-01" } } });
+    const back = (d?: string) => (d ? new Date(new Date(`${d}T00:00:00Z`).getTime() - days * 86_400_000).toISOString().slice(0, 10) : d);
+    const c = JSON.parse(JSON.stringify(m!.coach ?? {}));
+    c.lastTipOn = back(c.lastTipOn);
+    for (const n of Object.values<any>(c.needs ?? {})) n.lastOn = back(n.lastOn);
+    for (const f of Object.values<any>(c.shown ?? {})) f.on = back(f.on);
+    await db.member.update({ where: { id: m!.id }, data: { coach: c } });
   };
   let amt = 500;
-  const answerWhatFor = async (phone: string) => {
+  const answerWhatFor = async (phone: string, pick = 0) => {
     const q = await send(phone, `paid ${amt++}`); // a new amount each time, so it is never a duplicate
-    return tap(phone, rowsOf(q)[0].id);
+    return tap(phone, rowsOf(q)[pick].id);
   };
+  const tipIn = (r: OutMsg[]) => r.find((x) => /small tip/i.test(x.text));
 
-  it("after a question had to be asked, a soft optional tip follows the recorded entry", async () => {
+  it("after a question had to be asked, a soft optional tip follows the entry, using their own item and amount, with no buttons to manage", async () => {
     const { phone } = await englishShop();
     const r = await answerWhatFor(phone);
     expect(all(r)).toMatch(/Recorded/);
-    const tip = r.find((x) => /small tip/i.test(x.text))!;
+    const tip = tipIn(r)!;
     expect(tip.text).toMatch(/only if useful/i);
-    expect(tip.text).toMatch(/paid 500 for milk/);
-    expect(tip.buttons!.map((b) => b.title)).toEqual(["No more tips"]);
+    expect(tip.text).toMatch(/“paid 500 for \w+”/); // their amount and the category they just tapped
+    expect(tip.buttons).toBeUndefined();
     expect(tip.text).not.toMatch(/wrong|mistake|should|must|incorrect/i); // never a scolding
+    expect(all(r)).not.toMatch(/no more tips/i);
   });
 
   it("a complete message gets no 'how to say it' tip", async () => {
@@ -763,45 +771,52 @@ describe.skipIf(!up)("soft coaching", () => {
     expect(all(await send(phone, "milk 300"))).not.toMatch(/small tip/i);
   });
 
-  it("at most one tip a day, and each kind at most twice ever", async () => {
+  it("learns: a tip that is followed by clean entries is retired for good", async () => {
     const { phone, db } = await englishShop();
-    expect(all(await answerWhatFor(phone))).toMatch(/small tip/i);
-    expect(all(await answerWhatFor(phone))).not.toMatch(/small tip/i); // same day
-    await resetDay(db);
-    expect(all(await answerWhatFor(phone))).toMatch(/small tip/i); // second and last time
-    await resetDay(db);
-    expect(all(await answerWhatFor(phone))).not.toMatch(/small tip/i);
+    expect(tipIn(await answerWhatFor(phone))).toBeTruthy();
+    for (const m of ["milk 110", "sugar 120", "tea powder 130", "milk 140", "sugar 150"]) await send(phone, m);
+    expect((await coachOf(db)).needs.what_for.learned).toBe(true);
+    await ageDays(db, 60);
+    expect(tipIn(await answerWhatFor(phone))).toBeUndefined();
   });
 
-  it("'No more tips' switches every kind of tip off", async () => {
+  it("learns: a question still needed comes back after a few days, and tips then space out", async () => {
     const { phone, db } = await englishShop();
-    const r = await answerWhatFor(phone);
-    expect(all(await tap(phone, r.find((x) => /small tip/i.test(x.text))!.buttons![0].id))).toMatch(/no more tips/i);
-    expect((await coachOf(db)).off).toBe(true);
-    await resetDay(db);
-    expect(all(await answerWhatFor(phone))).not.toMatch(/small tip|did you know/i);
+    expect(tipIn(await answerWhatFor(phone))).toBeTruthy();
+    expect(tipIn(await answerWhatFor(phone))).toBeUndefined(); // same day
+    await ageDays(db, 1);
+    expect(tipIn(await answerWhatFor(phone))).toBeUndefined(); // the same tip waits at least 3 days
+    await ageDays(db, 3);
+    expect(tipIn(await answerWhatFor(phone))).toBeTruthy();
+    expect((await coachOf(db)).gapDays).toBeGreaterThan(1); // it did not stick, so be gentler
   });
 
-  it("early on, one feature tip a day after a few entries, skipping features they already use", async () => {
+  it("feature tips fit the person: someone who gives credit hears about udhaar first", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 500 udhaar diya");
+    await send(phone, "milk 100");
+    const third = await send(phone, "sugar 100");
+    const tip = third.find((x) => /did you know/i.test(x.text))!;
+    expect(tip.text).toMatch(/udhaar book/i);
+    expect(tip.buttons!.map((b) => b.id)).toEqual(["a:udhaar"]);
+  });
+
+  it("feature tips skip what they already use, and come at most once a day", async () => {
     const { phone, db } = await englishShop();
     await send(phone, "milk 100");
     await send(phone, "sugar 100");
     const third = await send(phone, "tea powder 100");
-    const tip = third.find((x) => /did you know/i.test(x.text))!;
-    expect(tip.text).toMatch(/photo of a bill/i);
-    expect(tip.text).toMatch(/optional|Totally/i);
+    expect(third.find((x) => /did you know/i.test(x.text))!.text).toMatch(/photo of a bill/i);
     expect(all(await send(phone, "milk 50"))).not.toMatch(/did you know/i); // once a day
-    // they already use voice, so the next tip skips it
-    await send(phone, "milk 60", { method: "VOICE" });
-    await resetDay(db);
+    await send(phone, "milk 60", { method: "VOICE" }); // they already use voice
+    await ageDays(db, 3);
     const next = await send(phone, "milk 70");
-    expect(all(next)).toMatch(/udhaar book/i);
     expect(all(next)).not.toMatch(/voice note/i);
-    expect(next.find((x) => /udhaar book/i.test(x.text))!.buttons!.map((b) => b.id)).toContain("a:udhaar");
+    expect(all(next)).toMatch(/udhaar book|budget/i);
   });
 
-  it("two Undos within an hour bring a kind offer of examples, once a day", async () => {
-    const { phone, db } = await englishShop();
+  it("two Undos within an hour bring a kind offer of examples, with no pressure", async () => {
+    const { phone } = await englishShop();
     const r1 = await send(phone, "milk 100");
     const first = await tap(phone, r1[0].buttons!.find((b) => /Undo/.test(b.title))!.id);
     expect(all(first)).not.toMatch(/mistakes happen/i);
@@ -809,28 +824,25 @@ describe.skipIf(!up)("soft coaching", () => {
     const second = await tap(phone, r2[0].buttons!.find((b) => /Undo/.test(b.title))!.id);
     const offer = second.find((x) => /mistakes happen/i.test(x.text))!;
     expect(offer.text).toMatch(/No worries/);
-    const ex = await tap(phone, offer.buttons![0].id);
-    expect(all(ex)).toMatch(/milk 300, sugar 150/);
+    expect(offer.buttons!.map((b) => b.title)).toEqual(["Show examples", "No thanks"]);
+    expect(all(await tap(phone, offer.buttons![0].id))).toMatch(/milk 300, sugar 150/);
     const r3 = await send(phone, "milk 300");
-    expect(all(await tap(phone, r3[0].buttons!.find((b) => /Undo/.test(b.title))!.id))).not.toMatch(/mistakes happen/i);
-    expect(await db.member.count()).toBe(1);
+    expect(all(await tap(phone, r3[0].buttons!.find((b) => /Undo/.test(b.title))!.id))).not.toMatch(/mistakes happen/i); // not again today
   });
 
   it("the 30-second tour: three taps, a sample entry that is undone, then ready", async () => {
     const phone = `97${String(Date.now()).slice(-8)}`;
     await send(phone, "hello");
     const done = await send(phone, "tea stall");
-    const intro = done.find((x) => /walk-through|वॉक|टूर/i.test(x.text) || x.buttons?.some((b) => /a:tour:1/.test(b.id)))!;
-    expect(intro.buttons!.map((b) => b.id)).toContain("a:tour:1");
+    const intro = done.find((x) => x.buttons?.some((b) => /a:tour:1/.test(b.id)))!;
     expect(intro.buttons!.length).toBeLessThanOrEqual(3);
     const s1 = await tap(phone, "a:tour:1");
     expect(s1[0].buttons!.map((b) => b.id)).toContain("a:tour:2");
     const s2 = await tap(phone, "a:tour:2");
     expect(all(s2)).toContain("₹10");
-    const undo = s2.flatMap((x) => x.buttons ?? []).find((b) => /undo/i.test(b.id) || /Undo/.test(b.title))!;
+    const undo = s2.flatMap((x) => x.buttons ?? []).find((b) => /Undo/.test(b.title))!;
     const s3 = await tap(phone, undo.id);
-    expect(all(s3)).toMatch(/you are ready|तैयार|ready/i);
-    // pressing the sample button again later does nothing
-    expect(all(await tap(phone, "a:tour:2"))).not.toContain("₹10");
+    expect(all(s3)).toMatch(/you are ready/i);
+    expect(all(await tap(phone, "a:tour:2"))).not.toContain("₹10"); // pressing the sample button again later does nothing
   });
 });
