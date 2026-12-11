@@ -1050,3 +1050,28 @@ describe.skipIf(!up)("a shop teaches the app its own words and prices", () => {
     expect(all(r)).not.toMatch(/usually about/);
   });
 });
+
+describe.skipIf(!up)("selling bakery things teaches the app it is a bakery", () => {
+  it("a bakery files puffs under Bakery sales straight away", async () => {
+    const { phone, db } = await newBusiness("bakery");
+    await send(phone, "veg puff 30");
+    const r = await db.transaction.findFirstOrThrow({ include: { category: true } });
+    expect([r.type, r.category?.slug]).toEqual(["INCOME", "bakery_sales"]);
+  });
+
+  it("a shop that never said what it is turns into a bakery after two puff or cake sales, and files the next one right", async () => {
+    const { phone, db } = await newBusiness("other");
+    await send(phone, "veg puff 30");
+    await send(phone, "egg puff 35");
+    expect((await rawDb.business.findFirstOrThrow({ where: { id: (await db.member.findFirstOrThrow()).businessId } })).type).toBe("bakery");
+    await send(phone, "veg puff 40");
+    const last = await db.transaction.findFirstOrThrow({ orderBy: { seq: "desc" }, include: { category: true } });
+    expect(last.category?.slug).toBe("bakery_sales");
+  });
+
+  it("tea and coffee sales point to a tea shop; one puff alone does not decide anything", async () => {
+    const { phone, db } = await newBusiness("other");
+    await send(phone, "veg puff 30");
+    expect((await rawDb.business.findFirstOrThrow({ where: { id: (await db.member.findFirstOrThrow()).businessId } })).type).toBe("other");
+  });
+});

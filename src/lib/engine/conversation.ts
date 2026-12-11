@@ -18,7 +18,7 @@ import { t, type MsgKey } from "../lang/messages";
 import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
-import { productOf } from "../nlu/products";
+import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
@@ -173,9 +173,9 @@ async function onboard(inb: Inbound, _now: Date): Promise<OutMsg[]> {
 async function learnBusinessType(env: Env) {
   if (env.biz.type !== "other") return;
   const rows = await env.db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null, description: { not: null } }, select: { description: true }, take: 60, orderBy: { createdAt: "desc" } });
-  if (rows.length < 3) return;
+  if (rows.length < 2) return;
   const seen = rows.map((r) => groupOfWords(r.description!)?.item.slug).filter((x): x is string => !!x);
-  const type = inferBusinessType(seen);
+  const type = inferBusinessType(seen) ?? inferFromSales(rows.map((r) => r.description!));
   if (!type) return;
   await rawDb.business.update({ where: { id: env.biz.id }, data: { type } });
   env.biz.type = type;
@@ -1112,7 +1112,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
       const toExpense = f.type === "INCOME";
       const target = toExpense
         ? (groupOfWords(f.description ?? "")?.group ?? "other_expense")
-        : (() => { const p = productOf(f.description ?? ""); return p && have.has(p.income) ? p.income : "sales"; })();
+        : (() => { const p = productOf(f.description ?? ""); return p ? incomeFor(p, have) : "sales"; })();
       const r = applyChange(env, f, { amount: null, category: have.has(target) ? target : toExpense ? "other_expense" : "sales", party: null, date: null, description: null });
       if (r === null) return [{ text: t(lang, "edit.notfound") }];
       if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
@@ -1158,7 +1158,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
       if (frag && can(role, "record")) {
         const prod = frag.kind === "item_word" ? productOf(frag.word) : null;
         const draft = frag.kind === "draft" ? frag.draft
-          : prod ? { ...blankDraft(), type: "INCOME" as const, category: env.ctx.cats.some((c) => c.slug === prod.income) ? prod.income : "sales", description: prod.name, confidence: 0.85 }
+          : prod ? { ...blankDraft(), type: "INCOME" as const, category: incomeFor(prod, new Set(env.ctx.cats.map((c) => c.slug))), description: prod.name, confidence: 0.85 }
           : { ...blankDraft(), type: "EXPENSE" as const, description: frag.word, confidence: 0.8 };
         return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }] });
       }
