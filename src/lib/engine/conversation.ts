@@ -6,7 +6,7 @@ import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catal
 import { encrypt, hashPin, phoneHash, verifyPin } from "../crypto";
 import { rawDb } from "../db";
 import { todayIn, type DateStr } from "../dates";
-import { LANG_NAMES, type Lang, type TxnType } from "../domain";
+import { LANGS, LANG_NAMES, type Lang, type TxnType } from "../domain";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -68,7 +68,7 @@ type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | nul
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
 type Learn = { slug: string; alias: string };
-type StepUpP = { action: "set_pin" } | { action: "edit"; txnId: string; next: Resolved; learn?: Learn | null } | { action: "undo"; txnId: string };
+type StepUpP = { action: "set_pin" } | { action: "edit"; txnId: string; next: Resolved; learn?: Learn | null } | { action: "undo"; txnId: string; more?: string[] };
 
 type Env = {
   db: TenantDb;
@@ -118,7 +118,8 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     const env: Env = { db, biz, member, actor: { id: member.id, name: member.name, channel: "whatsapp" }, lang, today, now, ctx, hints, text, deps };
 
     let out: OutMsg[] | null = null;
-    if (pending) out = await answerPending(env, pending, inb);
+    if (inb.buttonId && /^[am]:/.test(inb.buttonId)) out = await handleAction(env, inb.buttonId);
+    else if (pending) out = await answerPending(env, pending, inb);
     else if (inb.buttonId) out = [{ text: t(lang, "stale") }];
     if (out === null) out = await handleNew(env, inb);
 
@@ -262,15 +263,23 @@ async function runBatch(env: Env, batch: Batch, ready: Ready[] = []): Promise<Ou
 async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> {
   if (!ready.length) return [];
   const saved: SavedItem[] = [];
+  const ids: string[] = [];
   for (const r of ready) {
     const s = await recordTransaction(env.db, r.txn, env.actor, {
       language: batch.lang, method: batch.method, confirmation: r.asked ? "USER_CONFIRMED" : "AUTO", sourceMessageId: batch.msgId, sourceIndex: r.idx,
     });
     saved.push({ ...r.txn, seq: s.seq, categoryName: env.ctx.cats.find((c) => c.slug === r.txn.categorySlug)?.name ?? null });
+    ids.push(s.id);
   }
   const dates = saved.map((s) => s.date).sort();
   const dayRows = await loadRows(env.db, { from: dates[0], to: dates[dates.length - 1] });
-  return [{ text: renderRecorded(saved, dayRows, { lang: env.lang, addr: env.member.address, today: env.today, showHints: env.hints }) }];
+  const text = renderRecorded(saved, dayRows, { lang: env.lang, addr: env.member.address, today: env.today, showHints: env.hints });
+  const list = ids.slice(-6).join(",");
+  // Everything after the first message is a tap: undo, fix, or open the menu.
+  const buttons = ids.length === 1
+    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, { id: "a:menu", title: t(env.lang, "btn.menu") }]
+    : [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo_all") }, { id: `a:fix:${list}`, title: t(env.lang, "btn.fix_one") }, { id: "a:menu", title: t(env.lang, "btn.menu") }];
+  return [{ text, buttons }];
 }
 
 async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: Inbound): Promise<OutMsg[] | null> {
@@ -284,10 +293,16 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
   }
   if (question.options.length) {
     let o = a.kind === "option" ? question.options[a.i] : undefined;
-    if (!o && a.kind === "text") { const w = normalize(a.text); o = question.options.find((x) => normalize(x.rawLabel ?? t(lang, x.label)) === w); }
+    if (o?.id === "other") return [{ text: t(lang, "ask.type_name") }]; // keeps the question open; the next typed name answers it
+    if (!o && a.kind === "text" && question.kind === "party") {
+      const name = a.text.replace(/\s+/g, " ").trim();
+      if (name && name.length <= 40 && !/\d/.test(name) && name.split(" ").length <= 4) { patch = { party: name }; skip = []; }
+    }
+    if (!o && !patch && a.kind === "text") { const w = normalize(a.text); o = question.options.find((x) => normalize(x.rawLabel ?? t(lang, x.label)) === w); }
     if (a.kind === "yes") return [{ text: t(lang, "still_waiting") }];
-    if (!o) return a.kind === "option" ? [{ text: t(lang, "still_waiting") }] : null;
-    patch = o.patch; skip = o.skip ?? [];
+    if (!o && patch) { /* a typed name answered a party question */ }
+    else if (!o) return a.kind === "option" ? [{ text: t(lang, "still_waiting") }] : null;
+    if (o) { patch = o.patch; skip = o.skip ?? []; }
   } else if (a.kind === "text") {
     if (question.kind === "amount") {
       const amt = findAmounts(a.text)[0];
@@ -462,15 +477,20 @@ async function answerReversal(env: Env, id: string, p: ReverseP, a: "yes" | "no"
   return gateFor(env, f) ? askStepUp(env, { action: "undo", txnId: f.id }) : execUndo(env, f.id);
 }
 
-async function execUndo(env: Env, txnId: string): Promise<OutMsg[]> {
-  const f = await getLiveTxn(env.db, txnId);
-  try {
-    await reverseTransaction(env.db, txnId, env.actor);
-  } catch (e) {
-    if (e instanceof LedgerError) return [{ text: t(env.lang, "stale") }];
-    throw e;
+async function execUndo(env: Env, txnId: string, more: string[] = []): Promise<OutMsg[]> {
+  const lines: string[] = [];
+  for (const id of [txnId, ...more]) {
+    const f = await getLiveTxn(env.db, id);
+    if (!f) continue;
+    try {
+      await reverseTransaction(env.db, id, env.actor);
+      lines.push(toLine(env, f));
+    } catch (e) {
+      if (!(e instanceof LedgerError)) throw e;
+    }
   }
-  return [{ text: t(env.lang, "undo.done", { line: f ? toLine(env, f) : "" }) }];
+  if (!lines.length) return [{ text: t(env.lang, "stale") }];
+  return [{ text: t(env.lang, "undo.done", { line: lines.join("; ") }), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -500,10 +520,106 @@ async function answerStepUp(env: Env, id: string, p: StepUpP, a: Answer, inb: In
   if (!(await claim(env, id))) return [{ text: t(env.lang, "stale") }];
   await env.db.member.update({ where: { id: m.id }, data: { pinFailures: 0, pinLockedUntil: null } });
   await audit(env.db, env.actor, "member.pin_ok", "Member", m.id, null, { action: p.action });
-  return p.action === "edit" ? execEdit(env, p.txnId, p.next, p.learn ?? null) : execUndo(env, p.txnId);
+  return p.action === "edit" ? execEdit(env, p.txnId, p.next, p.learn ?? null) : execUndo(env, p.txnId, p.more);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Tap actions: buttons and list rows that carry their own meaning (not tied to an open question).
+
+const MENU_QUERIES: Record<string, { metric: "spend" | "top_expenses" | "payables" | "cash_balance"; period: "today" | "this_week" | "this_month" | null }> = {
+  today: { metric: "spend", period: "today" }, week: { metric: "spend", period: "this_week" }, month: { metric: "spend", period: "this_month" },
+  top: { metric: "top_expenses", period: "this_month" }, owe: { metric: "payables", period: null }, cash: { metric: "cash_balance", period: null },
+};
+
+const menuList = (env: Env, head: string): OutMsg => ({
+  text: head,
+  list: {
+    button: t(env.lang, "btn.menu"),
+    rows: [
+      ...(["today", "week", "month", "top", "owe", "cash"] as const).map((k) => ({ id: `m:${k}`, title: t(env.lang, `menu.${k}` as MsgKey) })),
+      { id: "a:undolast", title: t(env.lang, "menu.undo") }, { id: "a:dash", title: t(env.lang, "menu.dash") }, { id: "a:lang", title: t(env.lang, "menu.lang") },
+    ],
+  },
+});
+const withMenu = (m: OutMsg, env: Env): OutMsg => (m.buttons || m.list ? m : { ...m, buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] });
+
+async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
+  const [kind, verb, arg, arg2] = id.split(":");
+  const lang = env.lang;
+  const role = env.member.role;
+  const mine = async (txnId: string) => {
+    const f = await getLiveTxn(env.db, txnId);
+    return f && (can(role, f.createdById === env.member.id ? "reverse.own" : "reverse.any") ? f : "denied");
+  };
+  if (kind === "m") {
+    const q = MENU_QUERIES[verb];
+    if (!q) return [{ text: t(lang, "stale") }];
+    if (!can(role, "query.full") && (q.period !== "today" || q.metric !== "spend")) return [{ text: t(lang, "perm.denied") }];
+    const spec = { metric: q.metric, period: q.period, from: null, to: null, category: null, party: null, minAmount: null, maxAmount: null, breakdown: false, limit: null };
+    return [withMenu(await runQuery(spec, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
+  }
+  switch (verb) {
+    case "menu": return [menuList(env, t(lang, "menu.head"))];
+    case "undolast": return startUndo(env, null);
+    case "dash": {
+      const url = await env.deps.dashboardUrl?.({ id: env.member.id, businessId: env.biz.id });
+      return [{ text: url ? t(lang, "dash.link", { url }) : t(lang, "dash.off") }];
+    }
+    case "lang": {
+      if (!can(role, "settings")) return [{ text: t(lang, "perm.denied") }];
+      return [{ text: t(lang, "lang.pick"), list: { button: t(lang, "btn.choose"), rows: [...LANGS.map((l) => ({ id: `a:setlang:${l}`, title: LANG_NAMES[l] })), { id: "a:setlang:auto", title: t(lang, "lang.auto_row") }] } }];
+    }
+    case "setlang": {
+      if (!can(role, "settings")) return [{ text: t(lang, "perm.denied") }];
+      const v = arg === "auto" ? null : (LANGS as readonly string[]).includes(arg) ? (arg as Lang) : undefined;
+      if (v === undefined) return [{ text: t(lang, "stale") }];
+      await env.db.business.update({ where: { id: "" }, data: { preferredLanguage: v } });
+      await audit(env.db, env.actor, "business.language", "Business", env.biz.id, { from: env.biz.preferredLanguage }, { to: v });
+      return [{ text: v ? t(v, "lang.set", { lang: LANG_NAMES[v] }) : t(lang, "lang.auto"), buttons: [{ id: "a:menu", title: t(v ?? lang, "btn.menu") }] }];
+    }
+    case "undo": {
+      const ids = (arg ?? "").split(",").filter(Boolean);
+      const found: FoundTxn[] = [];
+      for (const i of ids) { const f = await mine(i); if (f === "denied") return [{ text: t(lang, "perm.denied") }]; if (f) found.push(f); }
+      if (!found.length) return [{ text: t(lang, "stale") }];
+      if (found.some((f) => gateFor(env, f))) return askStepUp(env, { action: "undo", txnId: found[0].id, more: found.slice(1).map((f) => f.id) });
+      return execUndo(env, found[0].id, found.slice(1).map((f) => f.id));
+    }
+    case "fix": {
+      const rows: { id: string; title: string; description?: string }[] = [];
+      for (const i of (arg ?? "").split(",").filter(Boolean)) {
+        const f = await getLiveTxn(env.db, i);
+        if (f) rows.push({ id: `a:cat:${f.id}:0`, title: Array.from(toLine(env, f)).slice(0, 24).join(""), description: `#${f.seq}` });
+      }
+      return rows.length ? [{ text: t(lang, "pick.entry"), list: { button: t(lang, "btn.choose"), rows } }] : [{ text: t(lang, "stale") }];
+    }
+    case "cat": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      const page = Math.max(0, Number(arg2) || 0);
+      // the categories this business actually uses come first
+      const cats = await env.db.category.findMany({ where: { archived: false, kind: { in: ["STOCK", "OPERATING"] } }, include: { _count: { select: { txns: true } } } });
+      cats.sort((x, y) => y._count.txns - x._count.txns || x.name.localeCompare(y.name));
+      const slice = cats.slice(page * 9, page * 9 + 9);
+      const rows = slice.map((c) => ({ id: `a:setcat:${f.id}:${c.slug}`, title: Array.from(categoryLabel(c.slug, c.name, lang)).slice(0, 24).join("") }));
+      if (cats.length > (page + 1) * 9) rows.push({ id: `a:cat:${f.id}:${page + 1}`, title: t(lang, "btn.more") });
+      return [{ text: `${t(lang, "pick.category")}\n${toLine(env, f)}`, list: { button: t(lang, "btn.choose"), rows } }];
+    }
+    case "setcat": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      const r = applyChange(env, f, { amount: null, category: arg2, party: null, date: null, description: null });
+      if (r === null) return [{ text: t(lang, "edit.notfound") }];
+      if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
+      const learn = r.next.categorySlug && f.description ? { slug: r.next.categorySlug, alias: f.description } : null;
+      return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next, learn }) : execEdit(env, f.id, r.next, learn);
+    }
+    default: return [{ text: t(lang, "stale") }];
+  }
+}
+
 // A fresh message
 
 async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
@@ -520,10 +636,9 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   const role = env.member.role;
 
   switch (i.intent) {
-    case "greeting": return [{ text: t(lang, "greet", { addr: env.member.address ? `, ${capitalize(env.member.address)}` : "" }) }];
-    case "help": return [{ text: t(lang, "help") }];
-    case "yes": case "no": return [{ text: t(lang, "unknown") }];
-    case "unknown": return [{ text: t(lang, "unknown") }];
+    case "greeting": return [menuList(env, t(lang, "greet", { addr: env.member.address ? `, ${capitalize(env.member.address)}` : "" }))];
+    case "help": return [menuList(env, t(lang, "help"))];
+    case "yes": case "no": case "unknown": return [withMenu({ text: t(lang, "unknown") }, env)];
 
     case "record": {
       if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
@@ -535,7 +650,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
     case "query": {
       if (!i.query) return [{ text: t(lang, "q.unclear") }];
       if (!can(role, "query.full") && (i.query.period !== "today" || QUERY_NEEDS_FULL.has(i.query.metric))) return [{ text: t(lang, "perm.denied") }];
-      return [await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats })];
+      return [withMenu(await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
     }
 
     case "edit": return i.edit ? startEdit(env, i.edit.target, i.edit.change) : [{ text: t(lang, "edit.notfound") }];

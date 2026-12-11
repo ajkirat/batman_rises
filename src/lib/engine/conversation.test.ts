@@ -219,3 +219,96 @@ describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
     expect(rows.at(-1)?.category?.slug).toBe("cups");
   });
 });
+
+describe.skipIf(!up)("tap-only follow-ups", () => {
+  const rowId = (r: OutMsg[], i: number) => r.find((x) => x.list)!.list!.rows[i].id;
+  const btn = (r: OutMsg[], title: RegExp) => r.find((x) => x.buttons)!.buttons!.find((b) => title.test(b.title))!.id;
+
+  it("every recorded reply carries Undo, Change category and Menu buttons", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk 300");
+    expect(r[0].buttons!.map((b) => b.title)).toEqual(["Undo", "Change category", "Menu"]);
+    const multi = await send(phone, "sugar 100, petrol 50");
+    expect(multi[0].buttons!.map((b) => b.title)).toEqual(["Undo all", "Fix one", "Menu"]);
+  });
+
+  it("Undo is one tap, no typing, and a second tap on the same button is harmless", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk 300");
+    const undo = btn(r, /Undo/);
+    expect(all(await tap(phone, undo))).toContain("Cancelled");
+    expect(summarize(await loadRows(db)).totalSpend).toBe(0);
+    expect(all(await tap(phone, undo)).toLowerCase()).toContain("changed");
+    expect(await db.transaction.count({ where: { status: "REVERSED" } })).toBe(1);
+  });
+
+  it("Undo all reverses every entry from that message", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk 300, sugar 100, petrol 50");
+    await tap(phone, btn(r, /Undo all/));
+    expect(summarize(await loadRows(db)).totalSpend).toBe(0);
+  });
+
+  it("Change category: pick from your own list, and the app learns the word", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "newspaper 30");
+    const list = await tap(phone, btn(r, /Change category/));
+    expect(list[0].list!.rows.length).toBeGreaterThan(3);
+    const cupsRow = list[0].list!.rows.find((x) => x.id.endsWith(":cups"))!;
+    expect(all(await tap(phone, cupsRow.id))).toContain("Updated");
+    await send(phone, "newspaper 45");
+    const rows = await db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null }, include: { category: true }, orderBy: { seq: "asc" } });
+    expect(rows.map((x) => x.category?.slug)).toEqual(["cups", "cups"]);
+  });
+
+  it("Fix one lets you choose which entry, then the category", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    const r = await send(phone, "milk 300, sugar 100");
+    const entries = await tap(phone, btn(r, /Fix one/));
+    expect(entries[0].list!.rows).toHaveLength(2);
+    const cats = await tap(phone, rowId(entries, 0));
+    expect(cats[0].list!.rows.length).toBeGreaterThan(3);
+  });
+
+  it("who-was-it questions offer the people you already know", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    const first = await send(phone, "udhaar 500 ramesh");
+    void first;
+    await send(phone, "bought stock 800 on credit from Kumar");
+    const r = await send(phone, "bought stock 900 on credit");
+    const q = r.find((x) => x.list || x.buttons)!;
+    const titles = (q.list?.rows ?? q.buttons!).map((x) => x.title);
+    expect(titles.join("|")).toContain("Kumar");
+    expect(titles.join("|")).toContain("Someone else");
+  });
+
+  it("Menu: today's spending is a tap, and the menu is offered on hello", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    const hello = await send(phone, "hi");
+    expect(hello[0].list!.rows.length).toBeGreaterThanOrEqual(8);
+    const today = await tap(phone, "m:today");
+    expect(all(today)).toContain("₹300");
+    expect(today[today.length - 1].buttons![0].id).toBe("a:menu");
+  });
+
+  it("language is changed by tapping, and staff cannot change it", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const pick = await tap(phone, "a:lang");
+    expect(pick[0].list!.rows).toHaveLength(6);
+    expect(all(await tap(phone, "a:setlang:hi"))).toMatch(/[ऀ-ॿ]/);
+    const staffPhone = `96${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    expect(all(await tap(staffPhone, "a:setlang:en"))).toMatch(/owner|role|मालिक|रोल|भूमिका|ओनर/i);
+  });
+
+  it("staff can fix their own entry but not someone else's", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const staffPhone = `95${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    const owners = await send(phone, "milk 300");
+    const mine = await send(staffPhone, "sugar 100");
+    expect(all(await tap(staffPhone, btn(owners, /Undo/)))).not.toContain("Cancelled");
+    expect(all(await tap(staffPhone, btn(mine, /Undo/)))).toContain("Cancelled");
+  });
+});

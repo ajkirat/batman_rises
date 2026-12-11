@@ -184,8 +184,14 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   // 5. The people a type needs.
   let paymentMode: PaymentMode = d.paymentMode ?? "CASH";
   if (type === "CREDIT_GIVEN" || type === "CREDIT_RECEIVED") paymentMode = "CREDIT";
-  if (NEEDS_PARTY.includes(type) && !d.party) return ask({ ...d, type }, { kind: "party", options: [], params: { amt, kind: type } });
-  if (paymentMode === "CREDIT" && !d.party) return ask({ ...d, type }, { kind: "party", options: [], params: { amt, kind: "CREDIT" } });
+  // Known people are offered as taps; a new name can still be typed.
+  const partyChoices = (): Option[] => {
+    const want: PartyKind | null = PARTY_KIND_FOR[type] ?? (type === "INCOME" || type === "CREDIT_GIVEN" ? "CUSTOMER" : "SUPPLIER");
+    const pool = ctx.parties.filter((p) => !want || p.kind === want).slice(0, 8);
+    return pool.length ? [...pool.map((p) => ({ ...opt(p.id, "opt.keep", { party: p.name, partyKind: p.kind }), rawLabel: p.name })), opt("other", "opt.someone_else", {})] : [];
+  };
+  if (NEEDS_PARTY.includes(type) && !d.party) return ask({ ...d, type }, { kind: "party", options: partyChoices(), params: { amt, kind: type } });
+  if (paymentMode === "CREDIT" && !d.party) return ask({ ...d, type }, { kind: "party", options: partyChoices(), params: { amt, kind: "CREDIT" } });
   // Credit and on-credit entries are only for someone we can name; a plain unpaid sale/purchase needs the same.
 
   // 6. Settling a due only makes sense when there is one.

@@ -112,7 +112,7 @@ export function renderRecorded(items: SavedItem[], dayRows: TxnRow[], o: { lang:
     const others = dayRows.filter((r) => r.date === dates[0] && !batchIds.has(r.seq)).length;
     if (others > 0 && (day.sales || day.totalSpend)) out.push(t(lang, "day.so_far", { day: dates[0] === o.today ? t(lang, "per.today") : shortDate(dates[0]), inc: money(day.sales), exp: money(day.totalSpend), net: money(day.net) }));
   }
-  if (o.showHints) out.push(`${t(lang, "hint.ask")}\n${t(lang, "hint.undo")}`);
+  if (o.showHints) out.push(t(lang, "hint.ask"));
   return out.join("\n\n");
 }
 
