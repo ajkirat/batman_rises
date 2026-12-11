@@ -57,6 +57,21 @@ export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[
   return { sent, skipped };
 }
 
+/** Which summaries are due on this (Indian) calendar day: daily always, weekly on Sunday, the udhaar nudge on Saturday, the monthly one on the 1st. */
+export function kindsFor(today: string): Kind[] {
+  const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
+  return ["DAILY", ...(dow === 0 ? ["WEEKLY" as const] : []), ...(dow === 6 ? ["UDHAAR" as const] : []), ...(today.endsWith("-01") ? ["MONTHLY" as const] : [])];
+}
+
+/** The one job the scheduler calls each evening: whatever summaries are due today, plus housekeeping. Safe to run twice; nothing is sent twice. */
+export async function runDaily(send: (to: string, msgs: OutMsg[]) => Promise<void>, now = new Date()) {
+  const today = todayIn("Asia/Kolkata", now);
+  const results: Record<string, unknown> = {};
+  for (const k of kindsFor(today)) results[k] = await sendSummaries(k, send, now).catch((e) => ({ error: (e as Error).message }));
+  results.maintenance = await maintenance(now).catch((e) => ({ error: (e as Error).message }));
+  return { today, ...results };
+}
+
 /** Housekeeping: message text is kept 90 days, and expired codes, counters and webhook records are dropped. */
 export async function maintenance(now = new Date()) {
   const days = (n: number) => new Date(now.getTime() - n * 86_400_000);

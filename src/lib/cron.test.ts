@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { dbUp, newBusiness } from "@/test/helpers";
-import { cronAuthorized, maintenance, periodKey, sendSummaries } from "./cron";
+import { cronAuthorized, kindsFor, maintenance, periodKey, runDaily, sendSummaries } from "./cron";
 import { handleMessage } from "./engine/conversation";
 import { rawDb } from "./db";
 import type { OutMsg } from "./engine/respond";
@@ -62,4 +62,22 @@ describe.skipIf(!up)("cron (real Postgres)", () => {
     expect(await a.db.transaction.count()).toBe(1);
     void rawDb;
   });
+
+  it("each evening sends what is due: daily always, weekly on Sunday, udhaar on Saturday, monthly on the 1st", () => {
+    expect(kindsFor("2026-12-09")).toEqual(["DAILY"]); // Wednesday
+    expect(kindsFor("2026-12-13")).toEqual(["DAILY", "WEEKLY"]); // Sunday
+    expect(kindsFor("2026-12-12")).toEqual(["DAILY", "UDHAAR"]); // Saturday
+    expect(kindsFor("2027-01-01")).toEqual(["DAILY", "MONTHLY"]);
+  });
+
+  it("the daily job reports what it did and is safe to run twice", async () => {
+    const sent: string[] = [];
+    const now = new Date("2026-12-09T15:30:00Z");
+    const a = await runDaily(async (to) => { sent.push(to); }, now);
+    const b = await runDaily(async (to) => { sent.push(to); }, now);
+    expect(a.today).toBe("2026-12-09");
+    expect(a).toHaveProperty("DAILY");
+    expect(a).toHaveProperty("maintenance");
+    expect((b as unknown as { DAILY: { sent: number } }).DAILY.sent).toBe(0);
+  }, 60_000);
 });
