@@ -59,7 +59,8 @@ export async function interpretWithLlm(text: string, ctx: NluContext, opts: { ti
         }),
       });
       if (!res.ok) {
-        console.error(`LLM interpret: ${model} -> ${res.status}`);
+        const why = (await res.text().catch(() => "")).slice(0, 300);
+        console.error(`LLM interpret: ${model} -> ${res.status} ${why}`);
         if (res.status === 404 || res.status === 400) continue; // maybe the model name: try the next
         return null;
       }
