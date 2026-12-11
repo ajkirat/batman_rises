@@ -22,7 +22,7 @@ describe("cron", () => {
   });
 });
 describe.skipIf(!up)("cron (real Postgres)", () => {
-  it("sends a daily summary once per day, only to businesses that recorded something", async () => {
+  it("sends a daily summary once per day, only to businesses that recorded something", { timeout: 120_000 }, async () => {
     const a = await newBusiness("tea_shop");
     await newBusiness("bakery"); // quiet
     await handleMessage({ from: a.phone, messageId: `c${Date.now()}`, method: "TEXT", text: "sold 2000, milk 300" });
