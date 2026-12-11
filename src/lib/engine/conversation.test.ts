@@ -5,6 +5,7 @@ import { balances, loadRows } from "./ledger";
 import { summarize } from "./analytics";
 import { addMember } from "./ledger";
 import { rawDb } from "../db";
+import { phoneHash } from "../crypto";
 import type { OutMsg } from "./respond";
 
 const up = await dbUp();
@@ -141,13 +142,31 @@ describe.skipIf(!up)("conversation (real Postgres, fake channel)", () => {
     expect(w).toMatch(/owner|role/i);
   });
 
-  it("an unknown number is onboarded with the right categories", async () => {
+  it("an unknown number gets a business straight away, with no questions", async () => {
     const phone = `97${String(Date.now()).slice(-8)}`;
-    const a = all(await send(phone, "hi"));
-    expect(a.toLowerCase()).toContain("business");
-    const b = all(await send(phone, "I run a bakery"));
-    expect(b.toLowerCase()).toContain("bakery");
+    const a = await send(phone, "hi");
+    expect(all(a)).toMatch(/No setup needed/);
+    expect(all(a)).not.toMatch(/what kind of business/i);
     expect(all(await send(phone, "flour 800"))).toContain("₹800");
+  });
+
+  it("the app learns what kind of shop it is from what is bought, quietly", async () => {
+    const phone = `97${String(Date.now()).slice(-8)}`;
+    await send(phone, "hi");
+    const m = await rawDb.member.findFirstOrThrow({ where: { phoneHash: phoneHash(phone) } });
+    expect((await rawDb.business.findUniqueOrThrow({ where: { id: m.businessId } })).type).toBe("other");
+    for (const x of ["flour 800", "butter 300", "eggs 240", "sugar 150"]) await send(phone, x);
+    const b = await rawDb.business.findUniqueOrThrow({ where: { id: m.businessId }, include: { categories: true } });
+    expect(b.type).toBe("bakery");
+    expect(b.categories.map((c) => c.slug)).toContain("bread_sales");
+  });
+
+  it("a tea shop that also sells biscuits and cigarettes records them as stock", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "cigarettes 600");
+    await send(phone, "biscuits 400");
+    const rows = await db.transaction.findMany({ include: { category: true }, orderBy: { seq: "asc" } });
+    expect(rows.map((r) => [r.description, r.category?.slug, r.type])).toEqual([["Cigarettes and bidi", "goods", "PURCHASE"], ["Biscuits", "goods", "PURCHASE"]]);
   });
 });
 
@@ -832,8 +851,7 @@ describe.skipIf(!up)("soft coaching", () => {
 
   it("the 30-second tour: three taps, a sample entry that is undone, then ready", async () => {
     const phone = `97${String(Date.now()).slice(-8)}`;
-    await send(phone, "hello");
-    const done = await send(phone, "tea stall");
+    const done = await send(phone, "hello");
     const intro = done.find((x) => x.buttons?.some((b) => /a:tour:1/.test(b.id)))!;
     expect(intro.buttons!.length).toBeLessThanOrEqual(3);
     const s1 = await tap(phone, "a:tour:1");

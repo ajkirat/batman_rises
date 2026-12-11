@@ -36,9 +36,11 @@ const RAW: CatalogItem[] = [
   I("flowers", "STOCK", "Flowers", "फूल", "ಹೂವು", "పువ్వులు", "പൂക്കൾ", "flower flowers phool hoovu puvvulu poovu pookkal"),
   I("paan_leaves", "STOCK", "Paan leaves", "पान के पत्ते", "ವೀಳ್ಯದೆಲೆ", "తమలపాకు", "വെറ്റില", "paan-leaves paan-patta betel velyada veelyada tamalapaku vettila"),
   I("supari", "STOCK", "Supari", "सुपारी", "ಅಡಿಕೆ", "వక్క", "അടയ്ക്ക", "supari adike vakka adakka areca"),
-  I("tobacco", "STOCK", "Tobacco products", "तंबाकू", "ತಂಬಾಕು", "పొగాకు", "പുകയില", "tobacco tambaku gutka gutkha zarda khaini cigarette cigarettes cigar bidi beedi"),
+  I("cigarettes", "STOCK", "Cigarettes and bidi", "सिगरेट / बीड़ी", "ಸಿಗರೇಟ್ / ಬೀಡಿ", "సిగరెట్ / బీడీ", "സിഗരറ്റ് / ബീഡി", "cigarette cigarettes cigar ciggarette ciggarettes sigret sigaret bidi beedi bidis"),
+  I("biscuits", "STOCK", "Biscuits", "बिस्कुट", "ಬಿಸ್ಕೆಟ್", "బిస్కెట్లు", "ബിസ്കറ്റ്", "biscuit biscuits biskut biskit cookies rusk"),
+  I("tobacco", "STOCK", "Tobacco products", "तंबाकू", "ತಂಬಾಕು", "పొగాకు", "പുകയില", "tobacco tambaku gutka gutkha zarda khaini cigar"),
   I("cold_drinks", "STOCK", "Cold drinks", "कोल्ड ड्रिंक", "ಕೋಲ್ಡ್ ಡ್ರಿಂಕ್ಸ್", "కూల్ డ్రింక్స్", "കോൾഡ് ഡ്രിങ്ക്സ്", "cold-drink colddrink cold-drinks cooldrink soda thums coke pepsi juice"),
-  I("snacks", "STOCK", "Snacks", "नाश्ता", "ತಿಂಡಿ", "స్నాక్స్", "പലഹാരം", "snack snacks namkeen biscuit biscuits samosa vada bonda tindi palaharam nashta"),
+  I("snacks", "STOCK", "Snacks", "नाश्ता", "ತಿಂಡಿ", "స్నాక్స్", "പലഹാരം", "snack snacks namkeen samosa vada bonda tindi palaharam nashta"),
   I("bread_stock", "STOCK", "Bread and buns", "ब्रेड", "ಬ್ರೆಡ್", "బ్రెడ్", "ബ്രെഡ്", "bread buns pav"),
   I("cups", "STOCK", "Cups and plates", "कप", "ಕಪ್", "కప్పులు", "കപ്പ്", "cup cups glass glasses plates plate disposable paper-cup"),
   I("packaging", "STOCK", "Packaging", "पैकिंग", "ಪ್ಯಾಕಿಂಗ್", "ప్యాకింగ్", "പാക്കിംഗ്", "packaging packing packing-material cover covers carry-bag box boxes"),
@@ -110,7 +112,7 @@ export const GROUP_SLUGS = new Set(GROUPS.map((g) => g.slug));
 const GROUP_OF: Record<string, string> = {
   milk: "groceries", sugar: "groceries", tea_powder: "groceries", coffee_powder: "groceries", flour: "groceries", butter: "groceries", oil: "groceries", eggs: "groceries",
   rice_dal: "groceries", vegetables: "groceries", fruits: "groceries", chicken: "groceries", mutton: "groceries", fish: "groceries", snacks: "groceries", bread_stock: "groceries", spices: "groceries",
-  flowers_jasmine: "goods", flowers_marigold: "goods", flowers_rose: "goods", flowers: "goods", paan_leaves: "goods", supari: "goods", tobacco: "goods", cold_drinks: "goods",
+  flowers_jasmine: "goods", flowers_marigold: "goods", flowers_rose: "goods", flowers: "goods", paan_leaves: "goods", supari: "goods", tobacco: "goods", cigarettes: "goods", biscuits: "goods", cold_drinks: "goods",
   spare_parts: "goods", lubricants: "goods", water_cans: "goods", scrap_material: "goods",
   cups: "supplies", packaging: "supplies", detergent: "supplies", cleaning: "supplies", stationery: "supplies", tissue: "supplies",
   petrol: "fuel", gas: "fuel", electricity: "utilities", water_bill: "utilities", phone_internet: "utilities", tools: "repairs",
@@ -165,6 +167,19 @@ export const BUSINESS_TYPES: BusinessType[] = [
   B("other", "Other business", "अन्य व्यापार", "ಇತರ ವ್ಯಾಪಾರ", "ఇతర వ్యాపారం", "മറ്റ് ബിസിനസ്", "other shop business general", ["sales", "other_income"], ["goods", "labour", "packaging", ...COMMON]),
 ];
 export const BUSINESS_TYPE_BY_KEY = new Map(BUSINESS_TYPES.map((b) => [b.key, b]));
+
+/** What kind of business buys these items? Needs at least 3 telling purchases and a clear winner, otherwise stays unknown. */
+export function inferBusinessType(itemSlugs: string[]): string | null {
+  const common = new Set(COMMON);
+  const scores = BUSINESS_TYPES.filter((b) => b.key !== "other" && b.key !== "distributor").map((b) => {
+    const mine = new Set(b.expenses.filter((e) => !common.has(e) && e !== "goods"));
+    return [b.key, itemSlugs.filter((x) => mine.has(x)).length, new Set(itemSlugs.filter((x) => mine.has(x))).size] as const;
+  }).sort((a, b) => b[1] - a[1] || b[2] - a[2]);
+  const [top, next] = scores;
+  if (!top || top[1] < 3 || top[2] < 2) return null;
+  if (next && next[1] >= top[1] && next[2] >= top[2]) return null;
+  return top[0];
+}
 
 /** What the owner said their business is ("chai ki dukaan", "bakery") to one of our types. */
 export function guessBusinessType(text: string): string | null {

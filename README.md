@@ -95,3 +95,7 @@ Inventory tracking, multiple branches and supplier reconciliation (phase 3); app
 ## Items vs categories
 
 People say **items** ("milk", "cups", "petrol"); the app decides the broad **category** ("Groceries & Ingredients", "Supplies & Stationery", "Fuel & Gas"). The item is kept as the entry's description and shown beside its category ("Milk (Groceries & Ingredients)"). Questions, edits and undo can name either: "spend on milk" filters by item, "spend on groceries" covers the whole group. An unknown word is classified into one of the business's own categories, and a correction teaches the app. Migration `20261213100000_items_and_categories` moves existing entries from old item-level categories to their groups (item names kept) and merges budgets/repeats accordingly.
+
+## No "what is your business?" question
+
+A new number gets a business immediately (type `other`, with the broad expense categories and Sales). After a few recorded purchases the app quietly infers the kind of shop from the items (e.g. flour, butter, eggs → bakery), saves it as a hint and adds that kind's sales lines (`inferBusinessType` in `catalog.ts`; needs ≥3 telling purchases and a clear winner, so mixed shops like tea + biscuits + cigarettes stay generic or pick the clearest). Cigarettes/bidi and biscuits are stock items under "Stock & raw materials".

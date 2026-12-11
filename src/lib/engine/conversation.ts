@@ -2,7 +2,7 @@ import "server-only";
 // The channel-agnostic heart of the product. A message arrives (text, a voice transcript or a button tap) and replies leave.
 // WhatsApp, a future SMS/Telegram adapter or the tests all talk to this one function; nothing here knows about Meta.
 import { Prisma } from "@/generated/prisma/client";
-import { BUSINESS_TYPE_BY_KEY, categoryLabel, itemLabel, guessBusinessType } from "../catalog";
+import { BUSINESS_TYPE_BY_KEY, categoryLabel, itemLabel, groupOfWords, inferBusinessType } from "../catalog";
 import { decrypt, encrypt, hashPin, normalizePhone, phoneHash, verifyPin, waNumber } from "../crypto";
 import { rawDb } from "../db";
 import { endOfMonth, startOfMonth, todayIn, type DateStr } from "../dates";
@@ -22,7 +22,7 @@ import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu
 import { shortDate } from "../dates";
 import { normalize } from "../text";
 import {
-  addCustomCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
+  addCustomCategory, ensureCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
   type Actor, type FoundTxn,
 } from "./ledger";
 import { receiveDocument, type DocPending } from "./documents";
@@ -151,33 +151,33 @@ async function logOut(db: TenantDb, memberId: string, out: OutMsg[], lang: Lang)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// Onboarding: a number we do not know is asked one question, then gets a business with the right categories.
+// Onboarding: a number we do not know gets a business straight away, with no questions. The kind of business is learned from what they record.
 
-async function onboard(inb: Inbound, now: Date): Promise<OutMsg[]> {
+async function onboard(inb: Inbound, _now: Date): Promise<OutMsg[]> {
   const text = inb.text?.trim() ?? "";
   const det = text ? detectLanguage(text) : null;
   const lang = (det?.lang ?? "en") as Lang;
   if (process.env.ALLOW_SIGNUP === "0") return [{ text: t(lang, "unregistered") }];
-  const hash = phoneHash(inb.from);
-  const sess = await rawDb.onboardingSession.findUnique({ where: { phoneHash: hash } });
-  if (!sess || sess.expiresAt < now || !text) {
-    await rawDb.onboardingSession.upsert({
-      where: { phoneHash: hash },
-      create: { phoneHash: hash, phoneEnc: encrypt(inb.from), step: "type", language: det?.lang ?? null, expiresAt: new Date(now.getTime() + 3_600_000) },
-      update: { step: "type", language: det?.lang ?? null, expiresAt: new Date(now.getTime() + 3_600_000) },
-    });
-    return [{ text: t((sess?.language as Lang | null) ?? lang, "onb.ask_type") }];
-  }
-  const type = guessBusinessType(text) ?? "other";
-  const useLang = (det?.lang ?? (sess.language as Lang | null) ?? "en") as Lang;
-  const bt = BUSINESS_TYPE_BY_KEY.get(type)!;
-  const { owner } = await createBusiness({ name: bt.names.en, type, language: null, ownerName: inb.name?.trim() || "Owner", ownerPhone: inb.from });
-  await rawDb.member.update({ where: { id: owner.id }, data: { lastLanguage: useLang } });
-  await rawDb.onboardingSession.delete({ where: { phoneHash: hash } }).catch(() => undefined);
+  const { owner } = await createBusiness({ name: "My business", type: "other", language: null, ownerName: inb.name?.trim() || "Owner", ownerPhone: inb.from });
+  await rawDb.member.update({ where: { id: owner.id }, data: { lastLanguage: lang } });
   return [
-    { text: t(useLang, "onb.done", { type: bt.names[useLang] }) },
-    { text: t(useLang, "tour.intro"), buttons: [{ id: "a:tour:1", title: t(useLang, "btn.tour_start") }, { id: "a:menu", title: t(useLang, "btn.skip") }] },
+    { text: t(lang, "onb.done") },
+    { text: t(lang, "tour.intro"), buttons: [{ id: "a:tour:1", title: t(lang, "btn.tour_start") }, { id: "a:menu", title: t(lang, "btn.skip") }] },
   ];
+}
+
+/** Quietly learn what kind of business this is from what it buys, so its sales lines and hints fit. Never asks, never announces. */
+async function learnBusinessType(env: Env) {
+  if (env.biz.type !== "other") return;
+  const rows = await env.db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null, description: { not: null } }, select: { description: true }, take: 60, orderBy: { createdAt: "desc" } });
+  if (rows.length < 3) return;
+  const seen = rows.map((r) => groupOfWords(r.description!)?.item.slug).filter((x): x is string => !!x);
+  const type = inferBusinessType(seen);
+  if (!type) return;
+  await rawDb.business.update({ where: { id: env.biz.id }, data: { type } });
+  env.biz.type = type;
+  const bt = BUSINESS_TYPE_BY_KEY.get(type)!;
+  for (const slug of bt.income) await ensureCategory(env.db, slug).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -314,6 +314,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
       }
     }
   }
+  await learnBusinessType(env);
   out.push(...(await tipAfterRecording(env, batch, saved)));
   return out;
 }
