@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildPostings } from "../postings";
-import { byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, unusualExpenses, type TxnRow } from "./analytics";
+import { openCreditDates, byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, unusualExpenses, type TxnRow } from "./analytics";
 import { TXN_TYPES } from "../domain";
 
 let n = 0;
@@ -85,5 +85,17 @@ describe("analytics", () => {
       // Wastage moves cost out of purchases into losses: together they equal what the contribution says is purchases
       expect(z(c.purchases), type).toBe(z(net("PURCHASES") + net("WASTAGE")));
     }
+  });
+});
+
+describe("openCreditDates", () => {
+  const r = (type: "CREDIT_GIVEN" | "CUSTOMER_PAYMENT", amountMinor: number, date: string, partyId = "p1") => ({ type, amountMinor, date, partyId }) as never;
+  it("payments clear the oldest credit first", () => {
+    const m = openCreditDates([r("CREDIT_GIVEN", 1000, "2026-01-01"), r("CREDIT_GIVEN", 500, "2026-02-01"), r("CUSTOMER_PAYMENT", 1000, "2026-02-10")]);
+    expect(m.get("p1")).toBe("2026-02-01");
+  });
+  it("part payment leaves the oldest credit open; fully paid parties are absent", () => {
+    expect(openCreditDates([r("CREDIT_GIVEN", 1000, "2026-01-01"), r("CUSTOMER_PAYMENT", 400, "2026-01-05")]).get("p1")).toBe("2026-01-01");
+    expect(openCreditDates([r("CREDIT_GIVEN", 1000, "2026-01-01"), r("CUSTOMER_PAYMENT", 1000, "2026-01-05")]).has("p1")).toBe(false);
   });
 });

@@ -36,6 +36,22 @@ describe.skipIf(!up)("cron (real Postgres)", () => {
     await sendSummaries("DAILY", send);
     expect(sent.filter((s) => s.to === a.phone)).toHaveLength(1);
   });
+  it("sends the udhaar nudge once a week, only when someone is overdue, with a one-tap button", { timeout: 120_000 }, async () => {
+    const a = await newBusiness("tea_shop");
+    await a.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
+    await handleMessage({ from: a.phone, messageId: `u${Date.now()}`, method: "TEXT", text: "ramesh ko 1500 udhaar diya" });
+    const sent: { to: string; m: OutMsg[] }[] = [];
+    const send = async (to: string, m: OutMsg[]) => void sent.push({ to, m });
+    await sendSummaries("UDHAAR", send);
+    expect(sent.filter((s) => s.to === a.phone)).toHaveLength(0); // recent: not overdue
+    await a.db.transaction.updateMany({ data: { txnDate: new Date(Date.now() - 30 * 86_400_000) } });
+    await sendSummaries("UDHAAR", send);
+    await sendSummaries("UDHAAR", send);
+    const mine = sent.filter((s) => s.to === a.phone);
+    expect(mine).toHaveLength(1);
+    expect(mine[0].m[0].text).toContain("Ramesh");
+    expect(mine[0].m[0].buttons![0].id).toBe("a:remindall");
+  });
   it("maintenance purges old message text but keeps the ledger", async () => {
     const a = await newBusiness("tea_shop");
     await handleMessage({ from: a.phone, messageId: `c${Date.now()}x`, method: "TEXT", text: "milk 300" });

@@ -290,3 +290,28 @@ export function insights(o: { today: DateStr; last14: TxnRow[]; thisWeek: TxnRow
 
 export const windowDays = (from: DateStr, to: DateStr) => daysIn({ from, to });
 export { addDays };
+
+/**
+ * Since when has each customer had udhaar open? Payments clear the oldest credit first, so the answer is the date of the oldest credit that
+ * payments have not yet covered. Customers with nothing open are not in the result.
+ */
+export function openCreditDates(rows: Pick<TxnRow, "type" | "amountMinor" | "date" | "partyId">[]): Map<string, DateStr> {
+  const by = new Map<string, { credits: { date: DateStr; amount: number }[]; paid: number }>();
+  for (const r of rows) {
+    if (!r.partyId || (r.type !== "CREDIT_GIVEN" && r.type !== "CUSTOMER_PAYMENT")) continue;
+    const e = by.get(r.partyId) ?? { credits: [], paid: 0 };
+    if (r.type === "CREDIT_GIVEN") e.credits.push({ date: r.date, amount: r.amountMinor });
+    else e.paid += r.amountMinor;
+    by.set(r.partyId, e);
+  }
+  const out = new Map<string, DateStr>();
+  for (const [id, e] of by) {
+    let left = e.paid;
+    for (const c of e.credits.sort((a, b) => a.date.localeCompare(b.date))) {
+      if (left >= c.amount) { left -= c.amount; continue; }
+      out.set(id, c.date);
+      break;
+    }
+  }
+  return out;
+}

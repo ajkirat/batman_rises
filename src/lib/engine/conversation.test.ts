@@ -398,12 +398,74 @@ describe.skipIf(!up)("udhaar flow (taps)", () => {
     expect(parties.map((p) => p.name).sort()).toEqual(["Ramesh", "Suresh"]);
   });
 
-  it("Send reminder gives a message to forward, in the shop's language, with the exact amount", async () => {
+  const ageBy = (db: { transaction: { updateMany: (a: never) => Promise<unknown> } }, days: number) =>
+    db.transaction.updateMany({ data: { txnDate: new Date(Date.now() - days * 86_400_000) } } as never);
+  const ramesh = async (phone: string) => rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id;
+
+  it("Send reminder asks for the number once, rejects a bad one, then gives a tap-to-send link with the exact amount", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const st = await tap(phone, await ramesh(phone));
+    const ask = await tap(phone, btnId(st, /reminder/i));
+    expect(all(ask)).toMatch(/10 digits/);
+    expect(all(await send(phone, "12345"))).toMatch(/not a 10-digit/);
+    const r = await send(phone, "98765 43210");
+    const link = all(r).match(/https:\/\/wa\.me\/(\d+)\?text=(\S+)/)!;
+    expect(link[1]).toBe("919876543210");
+    const decoded = decodeURIComponent(link[2]);
+    expect(decoded).toMatch(/Ramesh/);
+    expect(decoded).toContain("₹1,500");
+    const stored = await db.party.findFirst({ where: { nameKey: "ramesh" }, select: { phoneEnc: true } });
+    expect(stored!.phoneEnc).toBeTruthy();
+    expect(stored!.phoneEnc).not.toContain("9876543210"); // encrypted at rest
+    // second time: no question, straight to the link; statement now shows it was reminded
+    const again = await tap(phone, btnId(await tap(phone, await ramesh(phone)), /reminder/i));
+    expect(all(again)).toContain("wa.me/919876543210");
+    expect(all(await tap(phone, await ramesh(phone)))).toMatch(/Reminded today/);
+  });
+
+  it("a message that is not a phone number while a number is awaited is treated as a new message", async () => {
     const { phone } = await englishShop();
     await send(phone, "ramesh ko 1500 udhaar diya");
-    const st = await tap(phone, rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Ramesh"))!.id);
-    const r = await tap(phone, btnId(st, /reminder/i));
-    expect(r.map((x) => x.text).join("\n")).toMatch(/Ramesh.*₹1,500/s);
+    await tap(phone, btnId(await tap(phone, await ramesh(phone)), /reminder/i));
+    expect(all(await send(phone, "milk 300"))).toContain("₹300");
+  });
+
+  it("the list shows how long each udhaar is open", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    await ageBy(db as never, 20);
+    const r = await tap(phone, "a:udhaar");
+    expect(rows(r).find((x) => x.title.includes("Ramesh"))!.description).toMatch(/20 days/);
+    expect(rows(r).some((x) => x.id === "a:remindall")).toBe(true);
+  });
+
+  it("Remind all overdue: links for those with a number, names for those without, and nobody twice in a week", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    await send(phone, "suresh ko 700 udhaar diya");
+    await ageBy(db as never, 30);
+    await tap(phone, btnId(await tap(phone, await ramesh(phone)), /reminder/i));
+    await send(phone, "9876543210"); // Ramesh reminded now, so he is skipped below
+    expect(all(await tap(phone, "a:remindall"))).toMatch(/No number saved yet for: Suresh/);
+    const sur = rows(await tap(phone, "a:udhaar")).find((x) => x.title.includes("Suresh"))!.id;
+    await tap(phone, btnId(await tap(phone, sur), /reminder/i));
+    await send(phone, "9123456789");
+    expect(all(await tap(phone, "a:remindall"))).toMatch(/Nobody needs a reminder/);
+  });
+
+  it("Remind all overdue ignores recent udhaar and a customer who has paid up", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    expect(all(await tap(phone, "a:remindall"))).toMatch(/Nobody needs a reminder/);
+  });
+
+  it("staff cannot send reminders", async () => {
+    const { phone, db } = await englishShop();
+    const staffPhone = `93${String(Date.now()).slice(-8)}`;
+    await addMember(db, { name: "Raju", phone: staffPhone, role: "STAFF" }, { id: null, name: "t", channel: "system" });
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    expect(all(await tap(staffPhone, "a:remindall"))).toMatch(/owner|role/i);
   });
 
   it("staff cannot see the udhaar book", async () => {

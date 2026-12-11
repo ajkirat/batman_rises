@@ -5,6 +5,9 @@ import { addDays, todayIn, startOfWeek } from "./dates";
 import { decrypt } from "./crypto";
 import { rawDb } from "./db";
 import { buildSummary } from "./engine/respond";
+import { isDue, OVERDUE_DAYS, udhaarBook } from "./engine/udhaar";
+import { formatINR } from "./money";
+import { t } from "./lang/messages";
 import { loadRows } from "./engine/ledger";
 import { forBusiness } from "./tenant-db";
 import type { Lang } from "./domain";
@@ -17,9 +20,9 @@ export function cronAuthorized(req: Request, secret = process.env.CRON_SECRET): 
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-type Kind = "DAILY" | "WEEKLY" | "MONTHLY";
+type Kind = "DAILY" | "WEEKLY" | "MONTHLY" | "UDHAAR";
 const isoWeek = (d: string) => { const t = new Date(`${startOfWeek(d)}T00:00:00Z`); t.setUTCDate(t.getUTCDate() + 3); const y = t.getUTCFullYear(); const j = new Date(Date.UTC(y, 0, 4)); return `${y}-W${String(1 + Math.round((t.getTime() - j.getTime()) / 604_800_000 + ((j.getUTCDay() + 6) % 7 - 3) / 7)).padStart(2, "0")}`; };
-export const periodKey = (kind: Kind, today: string) => (kind === "DAILY" ? today : kind === "WEEKLY" ? isoWeek(today) : addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7));
+export const periodKey = (kind: Kind, today: string) => (kind === "DAILY" ? today : kind === "WEEKLY" || kind === "UDHAAR" ? isoWeek(today) : addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7));
 
 /** Send each business's summary to its owner(s), at most once per period no matter how often the job fires or retries. */
 export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[]) => Promise<void>, now = new Date()): Promise<{ sent: number; skipped: number }> {
@@ -28,20 +31,26 @@ export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[
   for (const b of businesses) {
     const today = todayIn(b.timezone, now);
     const key = periodKey(kind, today);
+    const db = forBusiness(b.id);
+    // The udhaar nudge goes out only in a week when somebody is actually overdue and not recently reminded
+    const due = kind === "UDHAAR" ? (await udhaarBook(db, today)).filter(isDue) : [];
+    if (kind === "UDHAAR" && !due.length) { skipped++; continue; }
     try {
       await rawDb.scheduledSend.create({ data: { businessId: b.id, kind, periodKey: key } });
     } catch (e) {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") { skipped++; continue; }
       throw e;
     }
-    const db = forBusiness(b.id);
     // Quiet businesses are not nagged: a daily message only when something was recorded today
     if (kind === "DAILY" && !(await loadRows(db, { from: today, to: today })).length) { skipped++; continue; }
     for (const o of b.members) {
       const phone = decrypt(o.phoneEnc);
       if (!phone) continue;
       const lang = ((b.preferredLanguage ?? o.lastLanguage) as Lang | null) ?? "en";
-      try { await send(phone, [{ text: await buildSummary(db, kind, today, lang) }]); sent++; }
+      const msg: OutMsg = kind === "UDHAAR"
+        ? { text: t(lang, "ud.nudge", { n: due.length, days: OVERDUE_DAYS, names: due.slice(0, 5).map((d) => `${d.name} ${formatINR(d.balanceMinor)}`).join(", ") }), buttons: [{ id: "a:remindall", title: t(lang, "btn.remind_all") }] }
+        : { text: await buildSummary(db, kind, today, lang) };
+      try { await send(phone, [msg]); sent++; }
       catch (e) { console.error("summary send failed:", (e as Error).message); await rawDb.scheduledSend.deleteMany({ where: { businessId: b.id, kind, periodKey: key } }); }
     }
   }

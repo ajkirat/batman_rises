@@ -3,10 +3,11 @@ import "server-only";
 // WhatsApp, a future SMS/Telegram adapter or the tests all talk to this one function; nothing here knows about Meta.
 import { Prisma } from "@/generated/prisma/client";
 import { BUSINESS_TYPE_BY_KEY, categoryLabel, guessBusinessType } from "../catalog";
-import { encrypt, hashPin, phoneHash, verifyPin } from "../crypto";
+import { decrypt, encrypt, hashPin, normalizePhone, phoneHash, verifyPin, waNumber } from "../crypto";
 import { rawDb } from "../db";
 import { todayIn, type DateStr } from "../dates";
 import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
+import { isDue, OVERDUE_DAYS, udhaarBook } from "./udhaar";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -66,6 +67,7 @@ type ClarifyP = Batch & { current: { item: Item; question: Question } };
 type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string } };
 type Change = NonNullable<Interpretation["edit"]>["change"];
 type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
+type PhoneP = { phoneFor: string };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
 type Learn = { slug: string; alias: string };
@@ -214,7 +216,9 @@ async function answerPending(env: Env, p: { id: string; kind: string; payload: P
   if (a === "stale") return [{ text: t(env.lang, "stale") }];
   const payload = p.payload as never;
   switch (p.kind) {
-    case "CLARIFY": return answerClarify(env, p.id, payload as ClarifyP, a, inb);
+    case "CLARIFY":
+      if ((payload as { phoneFor?: string }).phoneFor) return answerPhone(env, p.id, payload as PhoneP, inb);
+      return answerClarify(env, p.id, payload as ClarifyP, a, inb);
     case "CONFIRM_TXNS": return answerConfirm(env, p.id, payload as ConfirmP, a);
     case "CONFIRM_EDIT": return answerEditPick(env, p.id, payload as EditP, a);
     case "CONFIRM_REVERSAL": return a.kind === "yes" || a.kind === "no" ? answerReversal(env, p.id, payload as ReverseP, a.kind) : null;
@@ -560,6 +564,28 @@ async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg
   return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
 }
 
+/** A tap-to-send link: opens the customer's chat on the owner's own WhatsApp with the reminder typed in. The owner presses Send, so no Meta template is needed. */
+async function reminderLink(env: Env, partyId: string, name: string, balMinor: number, number: string): Promise<OutMsg> {
+  const msg = t(env.lang, "ud.reminder", { name, amt: formatINR(balMinor), shop: env.biz.name });
+  const url = `https://wa.me/${waNumber(number)}?text=${encodeURIComponent(msg)}`;
+  await audit(env.db, env.actor, "udhaar.reminded", "Party", partyId, null, { via: "link" });
+  return { text: t(env.lang, "ud.remind_link", { name, url }) };
+}
+
+/** The owner types a customer's number once; it is stored encrypted and the reminder goes out straight away. */
+async function answerPhone(env: Env, pendingId: string, p: PhoneP, inb: Inbound): Promise<OutMsg[] | null> {
+  const text = inb.text?.trim() ?? "";
+  if (!/\d{5}/.test(text)) return null; // not a number: treat as a new message
+  const digits = normalizePhone(text);
+  if (!/^[6-9]\d{9}$/.test(digits)) return [{ text: t(env.lang, "ud.phone_bad") }];
+  if (!(await claim(env, pendingId))) return [{ text: t(env.lang, "stale") }];
+  const party = (await loadParties(env.db)).find((x) => x.id === p.phoneFor);
+  if (!party) return [{ text: t(env.lang, "stale") }];
+  await env.db.party.update({ where: { id: party.id }, data: { phoneEnc: encrypt(digits) } });
+  await audit(env.db, env.actor, "party.phone_set", "Party", party.id, null, null);
+  return [{ ...(await reminderLink(env, party.id, party.name, party.receivableMinor, digits)), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+}
+
 /** Udhaar: who owes you, who you owe, a statement per person, and one-tap settling. Everything is read from the ledger. */
 async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2: string | undefined): Promise<OutMsg[]> {
   const lang = env.lang;
@@ -571,11 +597,29 @@ async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2
   if (verb === "udhaar") {
     const open = parties.filter((p) => p.receivableMinor > 0 || p.payableMinor > 0).sort((a, b) => Math.abs(owing(b)) - Math.abs(owing(a)));
     const recv = open.reduce((s, p) => s + p.receivableMinor, 0), pay = open.reduce((s, p) => s + p.payableMinor, 0);
-    const rows = open.slice(0, 8).map((p) => ({
-      id: `a:party:${p.id}`, title: Array.from(`${p.name} · ${formatINR(Math.abs(owing(p)))}`).slice(0, 24).join(""), description: t(lang, owing(p) > 0 ? "ud.owes_you" : "ud.you_owe"),
-    }));
-    rows.push({ id: "a:newudhaar", title: t(lang, "btn.new_udhaar"), description: "" });
-    return [{ text: open.length ? t(lang, "ud.summary", { recv: formatINR(recv), pay: formatINR(pay) }) : t(lang, "ud.none"), list: { button: t(lang, "btn.choose"), rows: rows.map((r) => (r.description ? r : { id: r.id, title: r.title })) } }];
+    const book = new Map((await udhaarBook(env.db, env.today)).map((r) => [r.id, r]));
+    const rows: { id: string; title: string; description?: string }[] = open.slice(0, 8).map((p) => {
+      const age = book.get(p.id)?.ageDays;
+      const what = t(lang, owing(p) > 0 ? "ud.owes_you" : "ud.you_owe");
+      return { id: `a:party:${p.id}`, title: Array.from(`${p.name} · ${formatINR(Math.abs(owing(p)))}`).slice(0, 24).join(""), description: age ? `${what} · ${t(lang, "ud.age", { n: age })}` : what };
+    });
+    rows.push({ id: "a:newudhaar", title: t(lang, "btn.new_udhaar") });
+    if (recv > 0) rows.push({ id: "a:remindall", title: t(lang, "btn.remind_all") });
+    return [{ text: open.length ? t(lang, "ud.summary", { recv: formatINR(recv), pay: formatINR(pay) }) : t(lang, "ud.none"), list: { button: t(lang, "btn.choose"), rows } }];
+  }
+
+  if (verb === "remindall") {
+    const book = await udhaarBook(env.db, env.today);
+    const due = book.filter(isDue);
+    if (!due.length) return [{ text: t(lang, "ud.remind_none", { n: OVERDUE_DAYS }), buttons: [menuBtn] }];
+    const out: OutMsg[] = [];
+    const withNumber = due.filter((d) => d.phone);
+    for (const d of withNumber.slice(0, 5)) out.push(await reminderLink(env, d.id, d.name, d.balanceMinor, d.phone!));
+    const rest = due.filter((d) => !d.phone).map((d) => d.name);
+    if (withNumber.length > 5) rest.push(...withNumber.slice(5).map((d) => d.name));
+    if (rest.length) out.push({ text: t(lang, "ud.no_number", { names: rest.join(", ") }) });
+    out[out.length - 1] = { ...out[out.length - 1], buttons: [menuBtn] };
+    return out;
   }
 
   if (verb === "newudhaar") {
@@ -590,7 +634,9 @@ async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2
     const rows = await loadRows(env.db, { partyId: p.id });
     const lines = rows.slice(-5).reverse().map((r) => `• ${shortDate(r.date)} · ${TYPE_LABEL[r.type][lang]} · ${formatINR(r.amountMinor)}`);
     const head = t(lang, bal > 0 ? "ud.bal_owes" : bal < 0 ? "ud.bal_you_owe" : "ud.bal_zero", { name: p.name, amt: formatINR(Math.abs(bal)) });
-    const text = [head, ...(lines.length ? ["", t(lang, "ud.recent"), ...lines] : [])].join("\n");
+    const dueRow = bal > 0 ? (await udhaarBook(env.db, env.today)).find((r) => r.id === p.id) : undefined;
+    const extra = dueRow ? [dueRow.ageDays ? t(lang, "ud.age", { n: dueRow.ageDays }) : "", dueRow.lastRemindedDays === null ? "" : dueRow.lastRemindedDays === 0 ? t(lang, "ud.reminded_today") : t(lang, "ud.reminded", { n: dueRow.lastRemindedDays })].filter(Boolean) : [];
+    const text = [head, ...extra, ...(lines.length ? ["", t(lang, "ud.recent"), ...lines] : [])].join("\n");
     const buttons = bal > 0
       ? [{ id: `a:gotpay:${p.id}`, title: t(lang, "btn.got_payment") }, { id: `a:gave:${p.id}`, title: t(lang, "btn.give_more") }, { id: `a:remind:${p.id}`, title: t(lang, "btn.remind") }]
       : bal < 0 ? [{ id: `a:ipaid:${p.id}`, title: t(lang, "btn.i_paid") }, menuBtn] : [{ id: `a:gave:${p.id}`, title: t(lang, "btn.give_more") }, menuBtn];
@@ -613,7 +659,13 @@ async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2
 
   if (verb === "remind") {
     if (bal <= 0) return [{ text: t(lang, "ud.bal_zero", { name: p.name }), buttons: [menuBtn] }];
-    return [{ text: t(lang, "ud.remind_head", { name: p.name }) }, { text: t(lang, "ud.reminder", { name: p.name, amt: formatINR(bal), shop: env.biz.name }), buttons: [menuBtn] }];
+    const phone = (await env.db.party.findFirst({ where: { id: p.id }, select: { phoneEnc: true } }))?.phoneEnc;
+    const number = phone ? decrypt(phone) : null;
+    if (!number) {
+      await createPending(env, "CLARIFY", { phoneFor: p.id } satisfies PhoneP);
+      return [{ text: t(lang, "ud.ask_phone", { name: p.name }) }];
+    }
+    return [{ ...(await reminderLink(env, p.id, p.name, bal, number)), buttons: [menuBtn] }];
   }
   return [{ text: t(lang, "stale") }];
 }
@@ -635,7 +687,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   }
   switch (verb) {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
-    case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
+    case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "remindall": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
     case "mode": {
       const f = await mine(arg);
       if (f === "denied") return [{ text: t(lang, "perm.denied") }];
