@@ -54,8 +54,8 @@ export async function interpretWithLlm(text: string, ctx: NluContext, opts: { ti
           max_tokens: 1500,
           system: SYSTEM,
           tools: [{ name: "interpret_message", description: "Report what the shopkeeper's message means.", input_schema: SCHEMA }],
-          tool_choice: { type: "tool", name: "interpret_message" },
-          messages: [{ role: "user", content: `<context>${JSON.stringify(context)}</context>\n<message>${text.slice(0, 1500)}</message>` }],
+          tool_choice: { type: "auto" },
+          messages: [{ role: "user", content: `<context>${JSON.stringify(context)}</context>\n<message>${text.slice(0, 1500)}</message>\nAnswer only by calling the interpret_message tool.` }],
         }),
       });
       if (!res.ok) {

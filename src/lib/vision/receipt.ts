@@ -132,7 +132,7 @@ async function ask(content: unknown[]): Promise<unknown> {
       method: "POST",
       signal: AbortSignal.timeout(50_000),
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model, max_tokens: 3000, tools: [TOOL], tool_choice: { type: "tool", name: TOOL.name }, messages: [{ role: "user", content }] }),
+      body: JSON.stringify({ model, max_tokens: 3000, tools: [TOOL], tool_choice: { type: "auto" }, messages: [{ role: "user", content: [...content, { type: "text", text: `Answer only by calling the ${TOOL.name} tool.` }] }] }),
     });
     if (!res.ok) {
       let detail = "";

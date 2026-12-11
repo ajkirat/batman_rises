@@ -27,7 +27,7 @@ export async function classifyItems(items: string[], ctx: NluContext): Promise<R
         method: "POST",
         signal: AbortSignal.timeout(12_000),
         headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-        body: JSON.stringify({ model, max_tokens: 600, tools: [tool], tool_choice: { type: "tool", name: tool.name }, messages: [{ role: "user", content: prompt }] }),
+        body: JSON.stringify({ model, max_tokens: 600, tools: [tool], tool_choice: { type: "auto" }, messages: [{ role: "user", content: `${prompt}\n\nAnswer only by calling the ${tool.name} tool.` }] }),
       });
       if (!res.ok) { console.error(`classify: ${model} -> ${res.status}`); if (res.status === 404 || res.status === 400) continue; return out; }
       const j = (await res.json()) as { content?: { type: string; input?: { picks?: { item?: unknown; slug?: unknown }[] } }[] };
