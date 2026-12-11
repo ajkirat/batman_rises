@@ -8,6 +8,7 @@ import { normalize } from "../text";
 import type { Account, CategoryKind, InputMethod, PartyKind, PaymentMode, Role, TxnMeta, TxnType } from "../domain";
 import type { DateStr } from "../dates";
 import { buildPostings, reversePostings, type PostingLine } from "../postings";
+import { learnItems, type ItemKnowledge } from "../nlu/memory";
 import type { PartyInfo, Resolved } from "./validate";
 import type { TxnRow } from "./analytics";
 import type { Target } from "../nlu/schema";
@@ -279,6 +280,17 @@ export async function categoryStats(db: AnyDb, today: DateStr): Promise<Record<s
     m[k] = { sum: (m[k]?.sum ?? 0) + r.amountMinor, n: (m[k]?.n ?? 0) + 1 };
   }
   return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { avgMinor: Math.round(v.sum / v.n), n: v.n }]));
+}
+
+/** What this shop's own entries say about its items: how it decided sale vs expense and category, and what each usually costs. */
+export async function itemKnowledge(db: AnyDb, today: DateStr): Promise<ItemKnowledge> {
+  const since = new Date(asDate(today).getTime() - 180 * 86_400_000);
+  const rows = await db.transaction.findMany({
+    where: { status: "CONFIRMED", reversesId: null, reversedAt: null, type: { in: ["INCOME", "EXPENSE", "PURCHASE"] }, partyId: null, description: { not: null }, txnDate: { gte: since } },
+    select: { description: true, type: true, amountMinor: true, supersedesId: true, createdAt: true, category: { select: { slug: true } } },
+    orderBy: { createdAt: "desc" }, take: 2000,
+  });
+  return learnItems(rows.map((r) => ({ description: r.description, type: r.type, amountMinor: r.amountMinor, slug: r.category?.slug ?? null, corrected: !!r.supersedesId, at: r.createdAt.getTime() })));
 }
 
 /** Was the same thing recorded in the last few minutes, by a different message? */

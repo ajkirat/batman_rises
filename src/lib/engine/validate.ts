@@ -6,6 +6,7 @@ import { addDays, diffDays, type DateStr } from "../dates";
 import { rupeesToMinor } from "../money";
 import { editDistance, fold, normalize } from "../text";
 import type { Draft } from "../nlu/schema";
+import { priceSurprise, type PriceStat } from "../nlu/memory";
 import type { MsgKey } from "../lang/messages";
 
 export type PartyInfo = { id: string; name: string; kind: PartyKind; aliases: string[]; receivableMinor: number; payableMinor: number };
@@ -17,6 +18,8 @@ export type ValidationCtx = {
   categories: CatInfo[];
   /** Typical amount per category slug, from this business's own history */
   categoryStats: Record<string, { avgMinor: number; n: number }>;
+  /** Typical price per item for this business (median of its own live entries) */
+  itemPrices?: Record<string, PriceStat>;
   stepUpThresholdMinor: number;
   /** Rupee amounts that really appear in what the person said. null = not checked (e.g. dashboard entry) */
   grounded: Set<number> | null;
@@ -42,7 +45,7 @@ export type Resolved = {
 export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
 export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
-export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big";
+export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price";
 
 export type Outcome =
   | { status: "ready"; txn: Resolved }
@@ -255,6 +258,8 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   if (ctx.grounded && !ctx.grounded.has(d.amount) && !skipped.has("ungrounded")) return { status: "confirm", txn: resolved, reason: "ungrounded", params: { amt } };
   const st = categorySlug ? ctx.categoryStats[categorySlug] : undefined;
   if (st && st.n >= 5 && amountMinor > st.avgMinor * 5 && amountMinor >= 100_000 && !skipped.has("unusual")) return { status: "confirm", txn: resolved, reason: "unusual", params: { amt, cat: categorySlug ?? "" } };
+  const usual = d.quantity ? null : priceSurprise(type, description, amountMinor, ctx.itemPrices);
+  if (usual !== null && !skipped.has("price")) return { status: "confirm", txn: resolved, reason: "price", params: { amt, usual: fmt(usual), item: description ?? "" } };
   if ((amountMinor >= 10_000_000 || (type === "OWNER_WITHDRAWAL" && amountMinor >= ctx.stepUpThresholdMinor)) && !skipped.has("big")) return { status: "confirm", txn: resolved, reason: "big", params: {} };
   if (ctx.isDuplicate?.(resolved) && !skipped.has("duplicate")) return { status: "confirm", txn: resolved, reason: "duplicate", params: {} };
 

@@ -122,4 +122,6 @@ export type NluContext = {
   businessType: string;
   parties: { name: string; kind: "SUPPLIER" | "CUSTOMER" | "EMPLOYEE" | "LENDER" | "OTHER"; aliases: string[] }[];
   categories: { slug: string; name: string; kind: "INCOME" | "STOCK" | "OPERATING"; aliases: string[] }[];
+  /** What this shop has taught us about its own item words (see nlu/memory.ts) */
+  memory?: Record<string, { kind: "sale" | "expense"; slug: string }>;
 };

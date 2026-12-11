@@ -5,6 +5,7 @@ import { interpretByRules } from "./rules";
 import { classifyItems } from "./classify";
 import { groupOfWords } from "../catalog";
 import { applyProducts } from "./products";
+import { applyMemory } from "./memory";
 import { type Interpretation, type NluContext } from "./schema";
 
 /** Intents the rule parser settles by itself; the LLM is never needed (or trusted) for these. */
@@ -62,9 +63,10 @@ function canonicalize(i: Interpretation): Interpretation {
 
 export async function interpret(text: string, ctx: NluContext): Promise<Interpretation> {
   // things a shop sells ("veg puff 30") are sales: settled by rule before anything is asked or guessed
-  const rules = applyProducts(interpretByRules(text, ctx), text, ctx.categories);
+  const learned = (x: Interpretation) => applyMemory(x, text, ctx.categories, ctx.memory);
+  const rules = learned(applyProducts(interpretByRules(text, ctx), text, ctx.categories));
   if (RULE_ONLY.has(rules.intent) || !llmEnabled() || isClean(rules, text)) return defaultToExpense(rules, ctx);
   const llm = await interpretWithLlm(text, ctx);
   if (!llm) return defaultToExpense(rules, ctx); // offline or failing: the rule reading still protects the books by asking
-  return defaultToExpense(applyProducts(canonicalize({ ...llm, language: llm.language ?? rules.language }), text, ctx.categories), ctx);
+  return defaultToExpense(learned(applyProducts(canonicalize({ ...llm, language: llm.language ?? rules.language }), text, ctx.categories)), ctx);
 }

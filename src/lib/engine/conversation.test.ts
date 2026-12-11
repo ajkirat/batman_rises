@@ -1013,3 +1013,40 @@ describe.skipIf(!up)("sales and expenses are told apart, recorded first", () => 
     expect(await types(db)).toEqual([["Samosa", "INCOME", "snack_sales"], ["Tea", "INCOME", "tea_sales"], ["Milk", "PURCHASE", "groceries"]]);
   });
 });
+
+describe.skipIf(!up)("a shop teaches the app its own words and prices", () => {
+  const rows = async (db: Awaited<ReturnType<typeof newBusiness>>["db"]) => (await db.transaction.findMany({ where: { reversesId: null, reversedAt: null }, include: { category: true }, orderBy: { seq: "asc" } })).map((r) => [r.description, r.type, r.category?.slug]);
+
+  it("after one flip, that word follows the shop's choice from then on, for that shop only", async () => {
+    const a = await newBusiness("flower_shop");
+    const b = await newBusiness("flower_shop");
+    const r = await send(a.phone, "veg puff 30");
+    const flip = r.flatMap((x) => x.buttons ?? []).find((x) => /expense/i.test(x.title))!;
+    await tap(a.phone, flip.id);
+    await send(a.phone, "veg puff 40");
+    await send(b.phone, "veg puff 40");
+    expect((await rows(a.db)).at(-1)?.[1]).toMatch(/EXPENSE|PURCHASE/);
+    expect((await rows(b.db)).at(-1)?.[1]).toBe("INCOME");
+  });
+
+  it("an amount ten times the usual for an item is questioned once, a normal one is not", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const n of [30, 32, 34, 35]) await send(phone, `veg puff ${n}`);
+    const r = await send(phone, "veg puff 300");
+    expect(all(r)).toMatch(/usually about/);
+    expect(all(r)).toMatch(/₹34\b/);
+    expect((await rows(db)).length).toBe(4);
+    const yes = await tap(phone, firstButton(r, 0));
+    expect(all(yes)).toMatch(/Recorded|₹300/);
+    expect((await rows(db)).length).toBe(5);
+    const ok = await send(phone, "veg puff 33");
+    expect(all(ok)).not.toMatch(/usually about/);
+  });
+
+  it("a quantity explains a big amount", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    for (const n of [30, 31, 32]) await send(phone, `veg puff ${n}`);
+    const r = await send(phone, "10 veg puff 300");
+    expect(all(r)).not.toMatch(/usually about/);
+  });
+});
