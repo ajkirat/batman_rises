@@ -182,3 +182,40 @@ describe.skipIf(!up)("LLM interpreter safety (stubbed model)", () => {
     expect(await db.transaction.count()).toBe(1);
   });
 });
+
+describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
+  afterEach(() => { vi.unstubAllGlobals(); delete process.env.ANTHROPIC_API_KEY; });
+
+  it("an item the list does not know is recorded as a general expense, not asked about", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "newspaper 30");
+    expect(all(r)).toContain("₹30");
+    const t = await db.transaction.findFirstOrThrow({ include: { category: true } });
+    expect(["EXPENSE", "PURCHASE"]).toContain(t.type);
+    expect(t.description?.toLowerCase()).toContain("newspaper");
+  });
+
+  it("the model may file an unknown item under one of the business's own categories, and only those", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    process.env.ANTHROPIC_API_KEY = "test";
+    let n = 0;
+    vi.stubGlobal("fetch", async () => {
+      n++;
+      // 1st call: the interpreter (fails -> rules); 2nd: the classifier picks a real slug and one invented slug
+      return n === 1 ? new Response("x", { status: 500 }) : new Response(JSON.stringify({ content: [{ type: "tool_use", input: { picks: [{ item: "ginger", slug: "sugar" }, { item: "other", slug: "made_up" }] } }] }), { status: 200 });
+    });
+    await send(phone, "ginger 40");
+    const t = await db.transaction.findFirstOrThrow({ include: { category: true } });
+    expect(t.category?.slug).toBe("sugar");
+  });
+
+  it("correcting the category teaches the app: the same word goes there next time", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "newspaper 30");
+    const r = await send(phone, "change that to cups");
+    await tap(phone, firstButton(r, 0));
+    await send(phone, "newspaper 45");
+    const rows = await db.transaction.findMany({ where: { status: "CONFIRMED", reversesId: null }, include: { category: true }, orderBy: { seq: "asc" } });
+    expect(rows.at(-1)?.category?.slug).toBe("cups");
+  });
+});

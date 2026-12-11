@@ -395,6 +395,15 @@ export function interpretByRules(text: string, ctx: NluContext): Interpretation 
     if (Number.isFinite(i.cashCount)) return finish(i);
   }
   const idx = buildCatIndex(ctx);
+  // "change that to snacks", "last one should be cups": move the last entry to another category
+  const rc = /^(?:please\s+)?(?:(?:change|make|set|move|put)\s+(?:the\s+)?(?:that|this|it|last(?:\s+(?:one|entry|expense|item))?|previous(?:\s+(?:one|entry))?)\s+(?:to|as|into|in|under)|(?:that|this|it|last(?:\s+(?:one|entry|expense|item))?|previous(?:\s+(?:one|entry))?)\s+(?:should\s+be|is|was))\s+(.{2,40}?)\s*[.!]?$/i.exec(text.trim());
+  if (rc && !findAmounts(text).length) {
+    const words = (rc[1].match(/[\p{L}\p{M}][\p{L}\p{M}\p{N}'.-]*/gu) ?? []).map((w) => fold(normalize(w)));
+    const cat = matchCategory(words, idx);
+    const i = emptyInterpretation("edit");
+    i.edit = { target: { which: "last", category: null, party: null, date: null, amount: null, type: null }, change: { amount: null, category: cat?.ref.slug ?? rc[1].trim(), party: null, date: null, description: null } };
+    return finish(i);
+  }
   const edit = interpretEdit(text, ctx, idx, ctx.today);
   if (edit) return finish(edit);
 

@@ -2,6 +2,7 @@ import "server-only";
 import { findAmounts } from "../money";
 import { interpretWithLlm, llmEnabled } from "./llm";
 import { interpretByRules } from "./rules";
+import { classifyItems } from "./classify";
 import { type Interpretation, type NluContext } from "./schema";
 
 /** Intents the rule parser settles by itself; the LLM is never needed (or trusted) for these. */
@@ -20,10 +21,30 @@ export function isClean(i: Interpretation, text: string): boolean {
   return sameAmounts && i.drafts.every((d) => d.type !== null && d.amount !== null && !d.ambiguity && d.confidence >= 0.8);
 }
 
+/** "ginger 40": a word and an amount and nothing else. This app tracks expenses, so that is an expense, never a question about what it was. */
+const isBareItem = (d: Interpretation["drafts"][number]) => d.type === null && d.amount !== null && (!d.ambiguity || d.ambiguity === "type") && !d.party && !d.category && !!d.description;
+
+/** Give unknown item words the best existing category (model), or a general expense with the word kept as the note. */
+async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Interpretation> {
+  if (i.intent !== "record") return i;
+  const bare = i.drafts.filter(isBareItem);
+  if (!bare.length) return i;
+  const picks = await classifyItems(bare.map((d) => d.description!), ctx);
+  return {
+    ...i,
+    drafts: i.drafts.map((d) => {
+      if (!isBareItem(d)) return d;
+      const slug = picks[d.description!] ?? null;
+      const kind = slug ? ctx.categories.find((c) => c.slug === slug)?.kind : null;
+      return { ...d, type: kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: slug, ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
+    }),
+  };
+}
+
 export async function interpret(text: string, ctx: NluContext): Promise<Interpretation> {
   const rules = interpretByRules(text, ctx);
-  if (RULE_ONLY.has(rules.intent) || !llmEnabled() || isClean(rules, text)) return rules;
+  if (RULE_ONLY.has(rules.intent) || !llmEnabled() || isClean(rules, text)) return defaultToExpense(rules, ctx);
   const llm = await interpretWithLlm(text, ctx);
-  if (!llm) return rules; // offline or failing: the rule reading still protects the books by asking
-  return { ...llm, language: llm.language ?? rules.language };
+  if (!llm) return defaultToExpense(rules, ctx); // offline or failing: the rule reading still protects the books by asking
+  return defaultToExpense({ ...llm, language: llm.language ?? rules.language }, ctx);
 }

@@ -67,7 +67,8 @@ type Change = NonNullable<Interpretation["edit"]>["change"];
 type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
-type StepUpP = { action: "set_pin" } | { action: "edit"; txnId: string; next: Resolved } | { action: "undo"; txnId: string };
+type Learn = { slug: string; alias: string };
+type StepUpP = { action: "set_pin" } | { action: "edit"; txnId: string; next: Resolved; learn?: Learn | null } | { action: "undo"; txnId: string };
 
 type Env = {
   db: TenantDb;
@@ -395,11 +396,11 @@ async function confirmEdit(env: Env, f: FoundTxn, change: Change): Promise<OutMs
   const r = applyChange(env, f, change);
   if (r === null) return [{ text: t(env.lang, "edit.notfound") }];
   if (r === "same") return [{ text: t(env.lang, "edit.same", { amt: formatINR(f.amountMinor) }) }];
-  const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: [f.id], change, lang: env.lang, txnId: f.id, next: r.next, confirm: true });
+  const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: [f.id], change, lang: env.lang, txnId: f.id, next: r.next, confirm: true, learn: r.next.categorySlug && r.next.categorySlug !== f.categorySlug && f.description ? { slug: r.next.categorySlug, alias: f.description } : null });
   return [{ text: t(env.lang, "edit.confirm", { what: labelFor(f, env.lang), old: r.old, new: r.new }), buttons: yesNoButtons(id, env.lang) }];
 }
 
-async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved }, a: Answer): Promise<OutMsg[] | null> {
+async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved; learn?: Learn | null }, a: Answer): Promise<OutMsg[] | null> {
   // Step 2: the person has seen "Change milk: ₹500 → ₹450?" and says yes or no
   if (p.confirm && p.txnId && p.next) {
     if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
@@ -407,7 +408,7 @@ async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boole
     if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }];
     const f = await getLiveTxn(env.db, p.txnId);
     if (!f) return [{ text: t(p.lang, "stale") }];
-    return gateFor(env, f, p.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: f.id, next: p.next }) : execEdit(env, f.id, p.next);
+    return gateFor(env, f, p.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: f.id, next: p.next, learn: p.learn }) : execEdit(env, f.id, p.next, p.learn ?? null);
   }
   // Step 1: picking one of several matches
   if (a.kind !== "option") return a.kind === "text" ? null : [{ text: t(p.lang, "still_waiting") }];
@@ -419,14 +420,24 @@ async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boole
   return p.mode === "undo" ? confirmUndo(env, found) : confirmEdit(env, found, p.change!);
 }
 
-async function execEdit(env: Env, txnId: string, next: Resolved): Promise<OutMsg[]> {
+async function execEdit(env: Env, txnId: string, next: Resolved, learn: { slug: string; alias: string } | null = null): Promise<OutMsg[]> {
   try {
     await replaceTransaction(env.db, txnId, next, env.actor, { language: env.lang, method: "TEXT", confirmation: "USER_CONFIRMED" });
   } catch (e) {
     if (e instanceof LedgerError) return [{ text: t(env.lang, "stale") }];
     throw e;
   }
+  if (learn) await rememberAlias(env, learn.slug, learn.alias);
   return [{ text: t(env.lang, "edit.done", { line: toLine(env, { ...next, categoryName: env.ctx.cats.find((c) => c.slug === next.categorySlug)?.name ?? null }) }) }];
+}
+
+/** The person told us where "ginger" belongs, so next time it goes there without asking. */
+async function rememberAlias(env: Env, slug: string, alias: string) {
+  const word = normalize(alias).replace(/\s+/g, "-");
+  if (!word || word.length < 3 || word.length > 40) return;
+  const cat = await env.db.category.findFirst({ where: { slug } });
+  if (!cat || cat.aliases.includes(word)) return;
+  await env.db.category.update({ where: { id: cat.id }, data: { aliases: { push: word } } });
 }
 
 async function startUndo(env: Env, target: Target | null): Promise<OutMsg[]> {
@@ -489,7 +500,7 @@ async function answerStepUp(env: Env, id: string, p: StepUpP, a: Answer, inb: In
   if (!(await claim(env, id))) return [{ text: t(env.lang, "stale") }];
   await env.db.member.update({ where: { id: m.id }, data: { pinFailures: 0, pinLockedUntil: null } });
   await audit(env.db, env.actor, "member.pin_ok", "Member", m.id, null, { action: p.action });
-  return p.action === "edit" ? execEdit(env, p.txnId, p.next) : execUndo(env, p.txnId);
+  return p.action === "edit" ? execEdit(env, p.txnId, p.next, p.learn ?? null) : execUndo(env, p.txnId);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
