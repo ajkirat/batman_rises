@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const config: NextConfig = {
   poweredByHeader: false,
-  serverExternalPackages: ["@prisma/client", "pg", "xlsx"],
+  serverExternalPackages: ["@prisma/client", "pg", "xlsx", "sharp"],
   async headers() {
     return [{
       source: "/:path*",

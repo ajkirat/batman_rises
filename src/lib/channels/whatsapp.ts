@@ -103,11 +103,11 @@ export async function downloadMedia(mediaId: string): Promise<{ bytes: Buffer; m
   if (!token()) return null;
   try {
     const meta = await fetch(`${GRAPH()}/${mediaId}`, { headers: { authorization: `Bearer ${token()}` }, signal: AbortSignal.timeout(10_000) });
-    if (!meta.ok) return null;
+    if (!meta.ok) { console.error(`downloadMedia: media lookup ${meta.status} ${(await meta.text()).slice(0, 200)}`); return null; }
     const { url, mime_type, file_size } = (await meta.json()) as { url: string; mime_type?: string; file_size?: number };
     if (!url || (file_size ?? 0) > MAX_MEDIA_BYTES) return null;
     const res = await fetch(url, { headers: { authorization: `Bearer ${token()}` }, signal: AbortSignal.timeout(20_000) });
-    if (!res.ok) return null;
+    if (!res.ok) { console.error(`downloadMedia: file download ${res.status}`); return null; }
     const bytes = Buffer.from(await res.arrayBuffer());
     return bytes.length > MAX_MEDIA_BYTES ? null : { bytes, mime: mime_type ?? res.headers.get("content-type") ?? "application/octet-stream" };
   } catch (e) {

@@ -2,9 +2,9 @@ import "server-only";
 import { rupeesToMinor, formatINR } from "../money";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
-import { sha256 } from "../crypto";
 import { t } from "../lang/messages";
-import { extractReceipt, itemsAddUp, receiptEnabled, type Receipt } from "../vision/receipt";
+import { extractReceipt, receiptEnabled, type Receipt } from "../vision/receipt";
+import { normalizeBill } from "../vision/normalize";
 import { audit } from "./ledger";
 import type { OutMsg } from "./respond";
 import { yesNoButtons } from "./respond";
@@ -27,7 +27,8 @@ export type DocPending = { documentId: string; txn: Resolved; lang: Lang };
 export async function receiveDocument(c: Ctx, media: { bytes: Buffer; mime: string }, caption: string | null): Promise<OutMsg[]> {
   const { lang } = c;
   if (!receiptEnabled()) return [{ text: t(lang, "doc.off") }];
-  const hash = sha256(media.bytes);
+  const norm = await normalizeBill(media.bytes, media.mime);
+  const hash = norm.sha256;
   const same = await c.db.document.findFirst({ where: { sha256: hash }, select: { id: true, status: true, extracted: true } });
   // a bill that was shown but never confirmed (or was discarded) may be sent again
   if (same && same.status !== "CONFIRMED") await c.db.document.delete({ where: { id: same.id } });
@@ -35,8 +36,8 @@ export async function receiveDocument(c: Ctx, media: { bytes: Buffer; mime: stri
     const e = (same.extracted ?? {}) as Partial<Receipt>;
     return [{ text: t(lang, "doc.dup", { date: e.date ? shortDate(e.date) : "-", amt: e.total ? formatINR(rupeesToMinor(e.total)) : "-" }) }];
   }
-  const r = await extractReceipt(media.bytes, media.mime);
-  if (!r || !r.readable || !r.total || !itemsAddUp(r)) return [{ text: t(lang, "doc.unreadable") }];
+  const r = await extractReceipt(norm.bytes, norm.mime);
+  if (!r || !r.readable || !r.total) return [{ text: t(lang, "doc.unreadable") }];
   const fp = fingerprint(r);
   if (fp) {
     const dup = await c.db.document.findFirst({ where: { fingerprint: fp, status: "CONFIRMED" }, select: { id: true } });
@@ -51,7 +52,7 @@ export async function receiveDocument(c: Ctx, media: { bytes: Buffer; mime: stri
     date, time: null, paymentMode: "CASH", partyId: null, partyName: null, partyKind: null, meta: {}, confidence: 0.9, notes: null,
   };
   const doc = await c.db.document.create({
-    data: { businessId: "", sha256: hash, mime: media.mime, sizeBytes: media.bytes.length, data: new Uint8Array(media.bytes), fingerprint: fp, extracted: r as unknown as Prisma.InputJsonValue, status: "EXTRACTED" },
+    data: { businessId: "", sha256: hash, mime: norm.mime, sizeBytes: norm.bytes.length, data: new Uint8Array(norm.bytes), fingerprint: fp, extracted: r as unknown as Prisma.InputJsonValue, status: "EXTRACTED" },
     select: { id: true },
   });
   await audit(c.db, c.actor, "document.received", "Document", doc.id, null, { sha256: hash, total: r.total });
