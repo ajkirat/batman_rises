@@ -9,6 +9,7 @@ import { todayIn, type DateStr } from "../dates";
 import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
 import { isDue, OVERDUE_DAYS, udhaarBook } from "./udhaar";
 import { budgetStatuses, newBudgetAlerts } from "./budgets";
+import { clarifyTip, coachOf, featureTip, markUsed, undoStruggle, type Coach, type Feature } from "./coach";
 import { forBusiness, type TenantDb } from "../tenant-db";
 import { yesNo } from "../lang/cues";
 import { addressTerm, detectLanguage } from "../lang/detect";
@@ -64,7 +65,7 @@ const OWNER_ONLY_TYPES = new Set<TxnType>(["OWNER_WITHDRAWAL", "OWNER_INVESTMENT
 // Pending-action payloads (stored as JSON; a person's answer may come minutes later, or from a different webhook worker)
 
 type Item = { draft: Draft; idx: number; skip: string[]; asked?: boolean };
-type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[] };
+type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[]; asked?: string[] };
 type ClarifyP = Batch & { current: { item: Item; question: Question } };
 type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string } };
 type Change = NonNullable<Interpretation["edit"]>["change"];
@@ -123,6 +124,10 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     const hints = (await db.message.count({ where: { direction: "OUT" } })) < 8;
     const env: Env = { db, biz, member, actor: { id: member.id, name: member.name, channel: "whatsapp" }, lang, today, now, ctx, hints, text, deps };
 
+    // features they have found on their own (so we never tip about those)
+    const used: Feature | null = inb.method === "IMAGE" || inb.method === "DOCUMENT" ? "photo" : inb.method === "VOICE" ? "voice" : inb.buttonId === "a:udhaar" ? "udhaar" : inb.buttonId === "a:plan" ? "plan" : null;
+    if (used) await useFeature(env, used);
+
     let out: OutMsg[] | null = null;
     if (inb.buttonId && /^[am]:/.test(inb.buttonId)) out = await handleAction(env, inb.buttonId);
     else if (pending) out = await answerPending(env, pending, inb);
@@ -168,7 +173,10 @@ async function onboard(inb: Inbound, now: Date): Promise<OutMsg[]> {
   const { owner } = await createBusiness({ name: bt.names.en, type, language: null, ownerName: inb.name?.trim() || "Owner", ownerPhone: inb.from });
   await rawDb.member.update({ where: { id: owner.id }, data: { lastLanguage: useLang } });
   await rawDb.onboardingSession.delete({ where: { phoneHash: hash } }).catch(() => undefined);
-  return [{ text: t(useLang, "onb.done", { type: bt.names[useLang] }) }];
+  return [
+    { text: t(useLang, "onb.done", { type: bt.names[useLang] }) },
+    { text: t(useLang, "tour.intro"), buttons: [{ id: "a:tour:1", title: t(useLang, "btn.tour_start") }, { id: "a:menu", title: t(useLang, "btn.skip") }] },
+  ];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -258,6 +266,7 @@ async function runBatch(env: Env, batch: Batch, ready: Ready[] = []): Promise<Ou
   const { item, o } = blocked[0];
   batch.queue = blocked.slice(1).map((b) => b.item);
   if (o.status === "ask") {
+    batch.asked = [...(batch.asked ?? []), o.question.kind]; // remembered so a gentle tip can follow once it is recorded
     const id = await createPending(env, "CLARIFY", { ...batch, current: { item: { ...item, draft: o.draft }, question: o.question } } satisfies ClarifyP);
     out.push(renderQuestion(o.question, id, env.lang));
   } else {
@@ -304,6 +313,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
       }
     }
   }
+  out.push(...(await tipAfterRecording(env, batch)));
   return out;
 }
 
@@ -515,7 +525,17 @@ async function execUndo(env: Env, txnId: string, more: string[] = []): Promise<O
     }
   }
   if (!lines.length) return [{ text: t(env.lang, "stale") }];
-  return [{ text: t(env.lang, "undo.done", { line: lines.join("; ") }), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+  const out: OutMsg[] = [{ text: t(env.lang, "undo.done", { line: lines.join("; ") }), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+  const c = getCoach(env);
+  if (c.tour === "undo") {
+    await setCoach(env, { ...c, tour: "done" });
+    out.push({ text: t(env.lang, "tour.s3"), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] });
+  } else {
+    const u = undoStruggle(c, env.now.getTime(), env.today);
+    await setCoach(env, u.next);
+    if (u.offer) out.push({ text: t(env.lang, "undo.offer"), buttons: [{ id: "a:howto", title: t(env.lang, "btn.howto_yes") }, { id: "a:notips", title: t(env.lang, "btn.no_thanks") }] });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -580,7 +600,57 @@ async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg
   return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
 }
 
+// Gentle guidance (engine/coach.ts): saved on the member, never more than one tip a day
+const getCoach = (env: Env): Coach => coachOf((env.member as { coach?: unknown }).coach);
+async function setCoach(env: Env, c: Coach) {
+  (env.member as { coach?: unknown }).coach = c;
+  await env.db.member.update({ where: { id: env.member.id }, data: { coach: c as unknown as Prisma.InputJsonValue } });
+}
+const stopTipsBtn = (env: Env) => ({ id: "a:notips", title: t(env.lang, "btn.stop_tips") });
+async function useFeature(env: Env, f: Feature) {
+  const next = markUsed(getCoach(env), f);
+  if (next) await setCoach(env, next);
+}
+
+/** After something was recorded: at most one soft tip, and only when it is likely to help. */
+async function tipAfterRecording(env: Env, batch: Batch): Promise<OutMsg[]> {
+  const c = getCoach(env);
+  const ct = batch.asked?.length ? clarifyTip(c, batch.asked, env.today) : null;
+  if (ct) {
+    await setCoach(env, ct.next);
+    return [{ text: t(env.lang, `tip.${ct.key}` as MsgKey), buttons: [stopTipsBtn(env)] }];
+  }
+  if (c.off || c.lastTipOn === env.today || c.tour === "undo") return [];
+  const entries = await env.db.transaction.count();
+  const ft = featureTip(c, { today: env.today, daysSinceSignup: Math.floor((env.now.getTime() - (env.member as { createdAt: Date }).createdAt.getTime()) / 86_400_000), entries });
+  if (!ft) return [];
+  await setCoach(env, ft.next);
+  const tryBtn = ft.feature === "udhaar" ? [{ id: "a:udhaar", title: t(env.lang, "menu.udhaar") }] : ft.feature === "plan" ? [{ id: "a:plan", title: t(env.lang, "menu.plan") }] : [];
+  return [{ text: t(env.lang, `tipf.${ft.feature}` as MsgKey), buttons: [...tryBtn, stopTipsBtn(env)] }];
+}
+
 const budgetName = (env: Env, slug: string | null) => (slug === null ? t(env.lang, "bud.total") : categoryLabel(slug, env.ctx.cats.find((c) => c.slug === slug)?.name ?? slug, env.lang));
+
+/** The 30-second walk-through, offered once after signup: record a sample, see Undo, done. */
+async function handleTour(env: Env, step: string | undefined): Promise<OutMsg[]> {
+  const lang = env.lang;
+  const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  if (!can(env.member.role, "record")) return [{ text: t(lang, "perm.denied") }];
+  if (step === "1") {
+    await setCoach(env, { ...getCoach(env), lastTipOn: env.today }); // no other tip on the day of the tour
+    return [{ text: t(lang, "tour.s1"), buttons: [{ id: "a:tour:2", title: t(lang, "btn.tour_rec") }, { id: "a:tour:skip", title: t(lang, "btn.skip") }] }];
+  }
+  if (step === "2") {
+    const c = getCoach(env);
+    if (c.tour === "undo" || c.tour === "done") return [{ text: t(lang, "stale"), buttons: [menuBtn] }];
+    await setCoach(env, { ...c, tour: "undo" });
+    const draft: Draft = { ...blankDraft(), type: "EXPENSE", amount: 10, description: t(lang, "tour.sample"), confidence: 0.95 };
+    const rec = await runBatch(env, { msgId: null, method: "TEXT", lang, queue: [{ draft, idx: 0, skip: [], asked: true }] });
+    return [...rec, { text: t(lang, "tour.s2") }];
+  }
+  await setCoach(env, { ...getCoach(env), tour: "done" });
+  return [{ text: t(lang, "menu.head"), buttons: [menuBtn] }];
+}
 
 /** A typed amount that is the WHOLE message ("5000", "₹5,000", "5k"). Anything with other words is a new message instead. */
 function onlyAmount(text: string): number | null {
@@ -868,6 +938,9 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
   }
   switch (verb) {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
+    case "notips": { await setCoach(env, { ...getCoach(env), off: true }); return [{ text: t(lang, "tips.off"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }]; }
+    case "howto": return [{ text: t(lang, "howto.examples"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }];
+    case "tour": return handleTour(env, arg);
     case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":
       return handlePlan(env, verb, arg, arg2, arg3);
     case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "remindall": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);

@@ -168,6 +168,8 @@ model Member {
   lastLanguage    String?
   address         String? // how they like to be addressed: "anna", "bhaiya", "sir"
   active          Boolean   @default(true)
+  // What gentle tips this person has already seen (see engine/coach.ts); never anything sensitive
+  coach           Json?
   createdAt       DateTime  @default(now())
 
   @@index([businessId])
