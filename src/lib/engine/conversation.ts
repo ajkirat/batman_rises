@@ -15,6 +15,7 @@ import { addressTerm, detectLanguage } from "../lang/detect";
 import { t, type MsgKey } from "../lang/messages";
 import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
+import { interpretFragment } from "../nlu/fragments";
 import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
@@ -26,7 +27,7 @@ import { receiveDocument, type DocPending } from "./documents";
 import { loadContext, recentTxns, validationCtx, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
 import { TYPE_LABEL } from "../lang/messages";
-import { labelFor, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
+import { labelFor, optTitle, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
 import { findCategory, findParty, normalizeType, validateDraft, type Question, type Resolved } from "./validate";
 
 export type Inbound = {
@@ -322,7 +323,7 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
       const name = a.text.replace(/\s+/g, " ").trim();
       if (name && name.length <= 40 && !/\d/.test(name) && name.split(" ").length <= 4) { patch = { party: name }; skip = []; }
     }
-    if (!o && !patch && a.kind === "text") { const w = normalize(a.text); o = question.options.find((x) => normalize(x.rawLabel ?? t(lang, x.label)) === w); }
+    if (!o && !patch && a.kind === "text") { const w = normalize(a.text); o = question.options.find((x) => normalize(optTitle(x, lang)) === w); }
     if (a.kind === "yes") return [{ text: t(lang, "still_waiting") }];
     if (!o && patch) { /* a typed name answered a party question */ }
     else if (!o) return a.kind === "option" ? [{ text: t(lang, "still_waiting") }] : null;
@@ -955,7 +956,17 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   switch (i.intent) {
     case "greeting": return [menuList(env, t(lang, "greet", { addr: env.member.address ? `, ${capitalize(env.member.address)}` : "" }))];
     case "help": return [menuList(env, t(lang, "help"))];
-    case "yes": case "no": case "unknown": return [withMenu({ text: t(lang, "unknown") }, env)];
+    case "yes": case "no": return [withMenu({ text: t(lang, "unknown") }, env)];
+    case "unknown": {
+      // A half-sentence ("paid", "udhaar", "petrol", "ramesh"): work out what is known and ask for the rest, instead of giving up
+      const frag = interpretFragment(text, env.ctx);
+      if (frag?.kind === "known_party") return handleUdhaar(env, "party", frag.partyId, undefined);
+      if (frag && can(role, "record")) {
+        const draft = frag.kind === "draft" ? frag.draft : { ...blankDraft(), type: "EXPENSE" as const, description: frag.word, confidence: 0.8 };
+        return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }] });
+      }
+      return [withMenu({ text: t(lang, "unknown") }, env)];
+    }
 
     case "record": {
       if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];

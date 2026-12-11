@@ -125,8 +125,12 @@ export function renderRecorded(items: SavedItem[], dayRows: TxnRow[], o: { lang:
 const QKEY: Record<Question["kind"], MsgKey> = {
   amount: "ask.amount", payee: "ask.payee", advance_role: "ask.advance_role", type: "ask.type", party: "ask.party", refund: "ask.refund", transfer: "ask.transfer",
   withdraw: "ask.withdraw", personal: "ask.personal", direction: "ask.direction", supplier_no_due: "ask.supplier_no_due", customer_no_due: "ask.customer_no_due",
-  which_party: "ask.which_party", date: "ask.date",
+  which_party: "ask.which_party", date: "ask.date", what_for: "ask.what_for", type_party: "ask.type_party",
 };
+
+/** What an option is called on its button: the shop's own category name, a person's name, or a translated label. */
+export const optTitle = (o: { label: MsgKey; rawLabel?: string; cat?: { slug: string; name: string } }, lang: Lang): string =>
+  o.cat ? categoryLabel(o.cat.slug, o.cat.name, lang) : o.rawLabel ?? t(lang, o.label);
 
 export function renderQuestion(q: Question, pendingId: string, lang: Lang): OutMsg {
   const params: Record<string, string | number> = { ...q.params };
@@ -134,8 +138,8 @@ export function renderQuestion(q: Question, pendingId: string, lang: Lang): OutM
   if (typeof params.amt === "number") params.amt = money(params.amt);
   const text = t(lang, QKEY[q.kind], params);
   if (!q.options.length) return { text };
-  if (q.options.length <= 3) return { text, buttons: q.options.map((o, i) => ({ id: `q:${pendingId}:${i}`, title: trunc(o.rawLabel ?? t(lang, o.label), 20) })) };
-  return { text, list: { button: t(lang, "btn.choose"), rows: q.options.map((o, i) => ({ id: `q:${pendingId}:${i}`, title: trunc(o.rawLabel ?? t(lang, o.label), 24) })) } };
+  if (q.options.length <= 3) return { text, buttons: q.options.map((o, i) => ({ id: `q:${pendingId}:${i}`, title: trunc(optTitle(o, lang), 20) })) };
+  return { text, list: { button: t(lang, "btn.choose"), rows: q.options.map((o, i) => ({ id: `q:${pendingId}:${i}`, title: trunc(optTitle(o, lang), 24) })) } };
 }
 
 export const yesNoButtons = (pendingId: string, lang: Lang) => [

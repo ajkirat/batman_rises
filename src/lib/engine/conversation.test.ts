@@ -633,3 +633,97 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
     expect((await send(staffPhone, "milk 50")).some((x) => /is due this month/.test(x.text))).toBe(false);
   });
 });
+
+describe.skipIf(!up)("incomplete sentences get smart follow-ups", () => {
+  const englishShop = async () => {
+    const b = await newBusiness("tea_shop");
+    await b.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
+    return b;
+  };
+  const rowsOf = (r: OutMsg[]) => r.find((x) => x.list)!.list!.rows;
+  const optionsOf = (r: OutMsg[]) => (r.find((x) => x.buttons || x.list)!.buttons ?? r.find((x) => x.list)!.list!.rows);
+
+  it("'paid 500' asks what it was for, offering this shop's own categories, then records the one tapped", async () => {
+    const { phone, db } = await englishShop();
+    const q = await send(phone, "paid 500");
+    expect(all(q)).toMatch(/what was it for/i);
+    expect(await db.transaction.count()).toBe(0);
+    const rows = rowsOf(q);
+    const milk = rows.find((r) => /milk/i.test(r.title))!;
+    expect(all(await tap(phone, milk.id))).toContain("₹500");
+    const t = await db.transaction.findFirst({ include: { category: true } });
+    expect(t!.category!.slug).toBe("milk");
+  });
+
+  it("'Other expense' is always there, so nobody is stuck", async () => {
+    const { phone, db } = await englishShop();
+    const rows = rowsOf(await send(phone, "spent 300"));
+    expect(rows[rows.length - 1].title).toMatch(/Other expense/i);
+    await tap(phone, rows[rows.length - 1].id);
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("'paid' alone: asks the amount, then what for, then records", async () => {
+    const { phone, db } = await englishShop();
+    expect(all(await send(phone, "paid"))).toMatch(/amount/i);
+    const q = await send(phone, "250");
+    expect(all(q)).toMatch(/what was it for/i);
+    await tap(phone, rowsOf(q)[0].id);
+    expect(await db.transaction.count()).toBe(1);
+  });
+
+  it("'bought' alone and 'udhaar' alone are guided the same way", async () => {
+    const { phone, db } = await englishShop();
+    expect(all(await send(phone, "bought"))).toMatch(/amount/i);
+    expect(all(await send(phone, "400"))).toMatch(/what was it for/i);
+    await send(phone, "no"); // leave it
+    expect(await db.transaction.count()).toBe(0);
+    const other = await englishShop();
+    expect(all(await send(other.phone, "udhaar"))).toMatch(/amount/i);
+    const dir = await send(other.phone, "300");
+    expect(all(dir)).toMatch(/give credit|credit/i);
+    expect(optionsOf(dir).map((o) => o.title).join("|")).toMatch(/I gave credit/);
+  });
+
+  it("a known person's name with an amount but no action offers what can happen with a person", async () => {
+    const { phone, db } = await englishShop();
+    await send(phone, "suresh ko 100 udhaar diya");
+    const q = await send(phone, "suresh 700");
+    expect(all(q)).toMatch(/Suresh, ₹700: what happened/);
+    const titles = optionsOf(q).map((o) => o.title);
+    expect(titles).toEqual(expect.arrayContaining(["I gave credit", "Payment received", "Supplier payment", "I took on credit"]));
+    await tap(phone, optionsOf(q).find((o) => o.title === "I gave credit")!.id);
+    expect(await db.transaction.count({ where: { type: "CREDIT_GIVEN" } })).toBe(2);
+  });
+
+  it("a known person's name alone opens their statement", async () => {
+    const { phone } = await englishShop();
+    await send(phone, "ramesh ko 1500 udhaar diya");
+    const r = await send(phone, "ramesh");
+    expect(all(r)).toContain("Ramesh owes you ₹1,500");
+    expect(r[0].buttons!.map((b) => b.title)).toContain("Got payment");
+  });
+
+  it("one unfamiliar word is taken as the thing spent on, and the amount is asked", async () => {
+    const { phone, db } = await englishShop();
+    expect(all(await send(phone, "petrol"))).toMatch(/petrol/i);
+    expect(await db.transaction.count()).toBe(0);
+    await send(phone, "600");
+    expect(await db.transaction.count()).toBe(1);
+    expect(summarizeSpend(await loadRows(db))).toBe(60000);
+  });
+
+  it("chat words are not turned into expenses", async () => {
+    const { phone, db } = await englishShop();
+    expect(all(await send(phone, "thanks"))).toMatch(/did not understand/i);
+    expect(await db.transaction.count()).toBe(0);
+  });
+
+  it("'salary' alone asks the amount, then records it as salary", async () => {
+    const { phone, db } = await englishShop();
+    expect(all(await send(phone, "salary"))).toMatch(/amount/i);
+    expect(all(await send(phone, "12000"))).toContain("₹12,000");
+    expect((await db.transaction.findFirst())!.type).toBe("EMPLOYEE_SALARY");
+  });
+});
+const summarizeSpend = (rows: Awaited<ReturnType<typeof loadRows>>) => summarize(rows).totalSpend;

@@ -39,8 +39,8 @@ export type Resolved = {
   notes: string | null;
 };
 
-export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string };
-export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "supplier_no_due" | "customer_no_due" | "which_party" | "date";
+export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
+export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
 export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big";
 
@@ -137,6 +137,19 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
         params: { amt, party: d.party ?? "" },
       });
     }
+    if (d.party) {
+      // Someone is named but not what happened: offer what can happen with a person, not "sale / expense"
+      return ask(d, {
+        kind: "type_party",
+        options: [
+          opt("gave", "opt.credit_given", { type: "CREDIT_GIVEN", partyKind: "CUSTOMER", paymentMode: "CREDIT", category: "sales", ambiguity: null }),
+          opt("got", "opt.payment_in", { type: "CUSTOMER_PAYMENT", partyKind: "CUSTOMER", ambiguity: null }),
+          opt("paid", "opt.supplier_payment", { type: "SUPPLIER_PAYMENT", partyKind: "SUPPLIER", ambiguity: null }),
+          opt("took", "opt.credit_taken", { type: "CREDIT_RECEIVED", partyKind: "SUPPLIER", paymentMode: "CREDIT", ambiguity: null }),
+        ],
+        params: { party: d.party, amt },
+      });
+    }
     return ask(d, {
       kind: "type",
       options: [
@@ -179,6 +192,11 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   let categorySlug = cat?.slug ?? null;
   if ((type === "INCOME" || type === "CREDIT_GIVEN") && cat && cat.kind !== "INCOME") categorySlug = "sales";
   if (!categorySlug) categorySlug = type === "INCOME" || type === "CREDIT_GIVEN" ? "sales" : type === "PURCHASE" || type === "CREDIT_RECEIVED" ? "goods" : type === "EXPENSE" ? "other_expense" : null;
+  // An expense with no hint at all of what it was for: ask, offering this shop's own categories (most used first)
+  if ((type === "EXPENSE" || type === "PURCHASE") && !cat && !d.description && !d.category && !d.party && !skipped.has("what_for")) {
+    const pool = ctx.categories.filter((c) => c.kind === "STOCK" || c.kind === "OPERATING").sort((a, b) => (ctx.categoryStats[b.slug]?.n ?? 0) - (ctx.categoryStats[a.slug]?.n ?? 0)).slice(0, 8);
+    return ask({ ...d, type }, { kind: "what_for", options: [...pool.map((c) => ({ ...opt(c.slug, "opt.keep", { category: c.slug, ambiguity: null }), cat: { slug: c.slug, name: c.name } })), opt("other_exp", "opt.other_expense", {}, ["what_for"])], params: { amt } });
+  }
   const description = d.description ?? (cat ? null : d.category && !ITEM_BY_SLUG.has(d.category) ? d.category : null);
 
   // 5. The people a type needs.

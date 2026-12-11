@@ -190,6 +190,8 @@ export const MSG = {
   "btn.rec_other": m("Different amount", "दूसरी रकम", "ಬೇರೆ ಮೊತ್ತ", "వేరే మొత్తం", "മറ്റൊരു തുക"),
   "btn.rec_skip": m("Skip this month", "इस महीने छोड़ें", "ಈ ತಿಂಗಳು ಬಿಡಿ", "ఈ నెల వదిలేయి", "ഈ മാസം ഒഴിവാക്കൂ"),
   "rec.ask_other": m("How much is {name} this month? Send the amount.", "इस महीने {name} कितना? रकम भेजिए।", "ಈ ತಿಂಗಳು {name} ಎಷ್ಟು? ಮೊತ್ತ ಕಳುಹಿಸಿ.", "ఈ నెల {name} ఎంత? మొత్తం పంపండి.", "ഈ മാസം {name} എത്ര? തുക അയയ്ക്കൂ."),
+  "ask.what_for": m("{amt}: what was it for?", "{amt}: यह किसलिए था?", "{amt}: ಇದು ಯಾವುದಕ್ಕೆ?", "{amt}: ఇది దేనికి?", "{amt}: ഇത് എന്തിനായിരുന്നു?"),
+  "ask.type_party": m("{party}, {amt}: what happened?", "{party}, {amt}: क्या हुआ?", "{party}, {amt}: ಏನಾಯಿತು?", "{party}, {amt}: ఏమైంది?", "{party}, {amt}: എന്താണ് സംഭവിച്ചത്?"),
   "perm.denied": m("Your role cannot do this. Please ask the owner.", "आपके रोल से यह नहीं हो सकता। मालिक से कहिए।", "ನಿಮ್ಮ ಪಾತ್ರಕ್ಕೆ ಇದು ಸಾಧ್ಯವಿಲ್ಲ. ಮಾಲೀಕರನ್ನು ಕೇಳಿ.", "మీ పాత్రకు ఇది కుదరదు. యజమానిని అడగండి.", "നിങ്ങളുടെ റോളിന് ഇത് ചെയ്യാനാവില്ല. ഉടമയോട് ചോദിക്കൂ."),
 
   // ---- queries ----
