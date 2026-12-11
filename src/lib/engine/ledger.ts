@@ -52,8 +52,15 @@ export async function createBusiness(o: { name: string; type: string; language: 
 
 export async function addMember(db: AnyDb, o: { name: string; phone: string; role: Role }, actor: Actor) {
   const hash = phoneHash(o.phone);
-  const taken = await rawDb.member.findUnique({ where: { phoneHash: hash }, select: { id: true } });
-  if (taken) throw new Error("This phone number already belongs to a business");
+  const taken = await rawDb.member.findUnique({ where: { phoneHash: hash }, select: { id: true, active: true, role: true, name: true } });
+  if (taken) {
+    // someone removed from this same shop can be added back; a number in use anywhere else is refused
+    const mine = !taken.active ? await db.member.findFirst({ where: { id: taken.id } }) : null;
+    if (!mine) throw new Error("This phone number already belongs to a business");
+    const back = await db.member.update({ where: { id: taken.id }, data: { active: true, role: o.role, name: o.name } });
+    await audit(db, actor, "member.added", "Member", back.id, null, { role: o.role, name: o.name, returning: true });
+    return back;
+  }
   const m = await db.member.create({ data: { businessId: "", name: o.name, role: o.role, phoneHash: hash, phoneEnc: encrypt(o.phone) } });
   await audit(db, actor, "member.added", "Member", m.id, null, { role: o.role, name: o.name });
   return m;

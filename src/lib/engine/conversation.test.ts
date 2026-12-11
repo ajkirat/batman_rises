@@ -895,3 +895,61 @@ describe.skipIf(!up)("items are not categories", () => {
   });
 });
 
+
+describe.skipIf(!up)("adding people from WhatsApp", () => {
+  const num = () => `96${String(Date.now()).slice(-8)}`;
+
+  it("the owner taps Add a person, picks a role, types name and number, and the person can use the shop", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const plan = await tap(phone, "a:plan");
+    const rows = plan[0].list!.rows;
+    expect(rows.map((r) => r.id)).toContain("a:team");
+    const team = await tap(phone, "a:team");
+    expect(team[0].list!.rows.map((r) => r.id)).toContain("a:tadd");
+    const roles = await tap(phone, "a:tadd");
+    expect(roles[0].buttons!.map((b) => b.id)).toEqual(["a:tnew:STAFF", "a:tnew:ACCOUNTANT", "a:tnew:MANAGER"]);
+    await tap(phone, "a:tnew:STAFF");
+    const helper = num();
+    const done = all(await send(phone, `Ravi ${helper}`));
+    expect(done).toMatch(/Added Ravi as Staff/);
+    expect(done).toContain(`wa.me/91${helper}`);
+    const m = await db.member.findFirstOrThrow({ where: { name: "Ravi" } });
+    expect(m.role).toBe("STAFF");
+    // the new person messages in and records straight away; staff cannot see full numbers
+    expect(all(await send(helper, "milk 100"))).toContain("₹100");
+    expect(all(await send(helper, "how much did I earn this month?"))).toMatch(/owner/i);
+  });
+
+  it("a bad number asks again; a number from another shop is refused", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    const other = await newBusiness("bakery");
+    await tap(phone, "a:tnew:STAFF");
+    expect(all(await send(phone, "Ravi 12345"))).toMatch(/10-digit/);
+    expect(all(await send(phone, `Ravi ${other.phone}`))).toMatch(/another shop/);
+  });
+
+  it("change role and remove; removed people are locked out and can be added back", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await tap(phone, "a:tnew:STAFF");
+    const helper = num();
+    await send(phone, `Sunita ${helper}`);
+    const m = await db.member.findFirstOrThrow({ where: { name: "Sunita" } });
+    expect(all(await tap(phone, `a:tset:${m.id}:ACCOUNTANT`))).toMatch(/Sunita is now Accountant/);
+    expect((await db.member.findFirstOrThrow({ where: { id: m.id } })).role).toBe("ACCOUNTANT");
+    expect(all(await tap(phone, `a:tdel:${m.id}`))).toMatch(/removed/);
+    expect(all(await send(helper, "milk 100"))).toMatch(/not registered/i);
+    await tap(phone, "a:tnew:MANAGER");
+    expect(all(await send(phone, `Sunita ${helper}`))).toMatch(/Added Sunita as Manager/);
+    expect(all(await send(helper, "milk 120"))).toContain("₹120");
+  });
+
+  it("only the owner can manage people", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const staff = num();
+    await addMember(db, { name: "Raju", phone: staff, role: "MANAGER" }, { id: null, name: "t", channel: "system" });
+    for (const id of ["a:team", "a:tadd", "a:tnew:OWNER"]) expect(all(await tap(staff, id))).toMatch(/owner|role/i);
+    const raju = await db.member.findFirstOrThrow({ where: { name: "Raju" } });
+    expect(all(await tap(staff, `a:tset:${raju.id}:STAFF`))).toMatch(/owner|role/i);
+    expect((await db.member.findFirstOrThrow({ where: { id: raju.id } })).role).toBe("MANAGER");
+  });
+});

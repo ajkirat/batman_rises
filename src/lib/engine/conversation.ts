@@ -22,7 +22,7 @@ import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu
 import { shortDate } from "../dates";
 import { normalize } from "../text";
 import {
-  addCustomCategory, ensureCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
+  addCustomCategory, addMember, ensureCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
   type Actor, type FoundTxn,
 } from "./ledger";
 import { receiveDocument, type DocPending } from "./documents";
@@ -72,6 +72,8 @@ type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string }
 type Change = NonNullable<Interpretation["edit"]>["change"];
 type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
 type PhoneP = { phoneFor: string };
+type TeamP = { teamRole: "MANAGER" | "ACCOUNTANT" | "STAFF" };
+const TEAM_ROLES = ["STAFF", "ACCOUNTANT", "MANAGER"] as const;
 type TypedAmountP = { budgetFor?: string; recNew?: string; recOnce?: string };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
@@ -230,6 +232,7 @@ async function answerPending(env: Env, p: { id: string; kind: string; payload: P
   const payload = p.payload as never;
   switch (p.kind) {
     case "CLARIFY":
+      if ((payload as TeamP).teamRole) return answerTeam(env, p.id, payload as TeamP, inb);
       if ((payload as { phoneFor?: string }).phoneFor) return answerPhone(env, p.id, payload as PhoneP, inb);
       if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
       return answerClarify(env, p.id, payload as ClarifyP, a, inb);
@@ -755,7 +758,7 @@ async function handlePlan(env: Env, verb: string, arg: string | undefined, arg2:
 
   switch (verb) {
     case "plan":
-      return [{ text: t(lang, "plan.head"), list: { button: t(lang, "btn.choose"), rows: [{ id: "a:budgets", title: t(lang, "plan.budgets") }, { id: "a:recs", title: t(lang, "plan.recurring") }] } }];
+      return [{ text: t(lang, "plan.head"), list: { button: t(lang, "btn.choose"), rows: [{ id: "a:budgets", title: t(lang, "plan.budgets") }, { id: "a:recs", title: t(lang, "plan.recurring") }, ...(can(env.member.role, "members") ? [{ id: "a:team", title: t(lang, "menu.team") }] : [])] } }];
 
     case "budgets": {
       const sts = await budgetStatuses(env.db, env.today);
@@ -844,6 +847,79 @@ async function reminderLink(env: Env, partyId: string, name: string, balMinor: n
   const url = `https://wa.me/${waNumber(number)}?text=${encodeURIComponent(msg)}`;
   await audit(env.db, env.actor, "udhaar.reminded", "Party", partyId, null, { via: "link" });
   return { text: t(env.lang, "ud.remind_link", { name, url }) };
+}
+
+const roleName = (env: Env, r: string) => t(env.lang, `role.${r}` as MsgKey);
+
+/** The owner types "Ravi 9876543210"; the person is added with the chosen role and the owner gets a tap-to-send invite link. */
+async function answerTeam(env: Env, pendingId: string, p: TeamP, inb: Inbound): Promise<OutMsg[] | null> {
+  const text = inb.text?.trim() ?? "";
+  if (!text || inb.buttonId) return null;
+  if (!can(env.member.role, "members")) return [{ text: t(env.lang, "perm.denied") }];
+  const digitsAll = text.replace(/[^\d+]/g, "");
+  if (digitsAll.length < 5 && !/\p{L}/u.test(text)) return null;
+  const phone = normalizePhone(text.replace(/[\p{L}\p{M}]+/gu, " "));
+  const name = text.replace(/[\d+()\-\s]+/g, " ").replace(/[^\p{L}\p{M} .']/gu, "").trim().slice(0, 40);
+  if (!/^[6-9]\d{9}$/.test(phone) || !name) return [{ text: t(env.lang, "team.bad"), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+  if (!(await claim(env, pendingId))) return [{ text: t(env.lang, "stale") }];
+  try {
+    await addMember(env.db, { name, phone, role: p.teamRole }, env.actor);
+  } catch {
+    return [{ text: t(env.lang, "team.taken"), buttons: [{ id: "a:team", title: t(env.lang, "menu.team") }, { id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+  }
+  const bot = process.env.WHATSAPP_DISPLAY_NUMBER ? `https://wa.me/${waNumber(process.env.WHATSAPP_DISPLAY_NUMBER)}` : "";
+  const msg = t(env.lang, "team.invite", { name, shop: env.biz.name, bot }).trim();
+  const url = `https://wa.me/${waNumber(phone)}?text=${encodeURIComponent(msg)}`;
+  return [{ text: t(env.lang, "team.added", { name, role: roleName(env, p.teamRole), url }), buttons: [{ id: "a:team", title: t(env.lang, "menu.team") }, { id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+}
+
+/** Add, change and remove people. Owner only: the owner is never listed as removable, and nobody can promote themselves. */
+async function handleTeam(env: Env, verb: string, id: string | undefined, role: string | undefined): Promise<OutMsg[]> {
+  const lang = env.lang;
+  if (!can(env.member.role, "members")) return [{ text: t(lang, "perm.denied") }];
+  const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  const trunc = (x: string) => Array.from(x).slice(0, 24).join("");
+  const roleButtons = (mk: (r: string) => string) => TEAM_ROLES.map((r) => ({ id: mk(r), title: roleName(env, r) }));
+  const target = async () => (id ? env.db.member.findFirst({ where: { id, active: true } }) : null);
+  switch (verb) {
+    case "team": {
+      const people = await env.db.member.findMany({ where: { active: true }, orderBy: { createdAt: "asc" } });
+      const rows = people.filter((x) => x.id !== env.member.id).slice(0, 8).map((x) => ({ id: `a:tm:${x.id}`, title: trunc(x.name), description: roleName(env, x.role) }));
+      rows.push({ id: "a:tadd", title: t(lang, "btn.add_person"), description: "" });
+      return [{ text: t(lang, "team.head"), list: { button: t(lang, "btn.choose"), rows: rows.map((r) => (r.description ? r : { id: r.id, title: r.title })) } }];
+    }
+    case "tadd": return [{ text: t(lang, "team.pick_role"), buttons: roleButtons((r) => `a:tnew:${r}`) }];
+    case "tnew": {
+      if (!TEAM_ROLES.includes(id as never)) return [{ text: t(lang, "stale") }];
+      await createPending(env, "CLARIFY", { teamRole: id as TeamP["teamRole"] } satisfies TeamP);
+      return [{ text: t(lang, "team.ask") }];
+    }
+    case "tm": {
+      const m = await target();
+      if (!m || m.id === env.member.id || m.role === "OWNER") return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "team.who", { name: m.name, role: roleName(env, m.role) }), buttons: [{ id: `a:tchg:${m.id}`, title: t(lang, "btn.change_role") }, { id: `a:tdel:${m.id}`, title: t(lang, "btn.remove") }, menuBtn] }];
+    }
+    case "tchg": {
+      const m = await target();
+      if (!m || m.id === env.member.id || m.role === "OWNER") return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "team.pick_role"), buttons: roleButtons((r) => `a:tset:${m.id}:${r}`) }];
+    }
+    case "tset": {
+      const m = await target();
+      if (!m || m.id === env.member.id || m.role === "OWNER" || !TEAM_ROLES.includes(role as never)) return [{ text: t(lang, "stale") }];
+      await env.db.member.update({ where: { id: m.id }, data: { role: role as "STAFF" } });
+      await audit(env.db, env.actor, "member.role_changed", "Member", m.id, { role: m.role }, { role });
+      return [{ text: t(lang, "team.role_set", { name: m.name, role: roleName(env, role!) }), buttons: [{ id: "a:team", title: t(lang, "menu.team") }, menuBtn] }];
+    }
+    case "tdel": {
+      const m = await target();
+      if (!m || m.id === env.member.id || m.role === "OWNER") return [{ text: t(lang, "stale") }];
+      await env.db.member.update({ where: { id: m.id }, data: { active: false } });
+      await audit(env.db, env.actor, "member.removed", "Member", m.id, { role: m.role }, null);
+      return [{ text: t(lang, "team.removed", { name: m.name }), buttons: [{ id: "a:team", title: t(lang, "menu.team") }, menuBtn] }];
+    }
+  }
+  return [{ text: t(lang, "stale") }];
 }
 
 /** The owner types a customer's number once; it is stored encrypted and the reminder goes out straight away. */
@@ -965,6 +1041,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
     case "tour": return handleTour(env, arg);
     case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":
       return handlePlan(env, verb, arg, arg2, arg3);
+    case "team": case "tm": case "tadd": case "tnew": case "tchg": case "tset": case "tdel": return handleTeam(env, verb, arg, arg2);
     case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "remindall": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
     case "mode": {
       const f = await mine(arg);

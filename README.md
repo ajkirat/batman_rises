@@ -99,3 +99,7 @@ People say **items** ("milk", "cups", "petrol"); the app decides the broad **cat
 ## No "what is your business?" question
 
 A new number gets a business immediately (type `other`, with the broad expense categories and Sales). After a few recorded purchases the app quietly infers the kind of shop from the items (e.g. flour, butter, eggs → bakery), saves it as a hint and adds that kind's sales lines (`inferBusinessType` in `catalog.ts`; needs ≥3 telling purchases and a clear winner, so mixed shops like tea + biscuits + cigarettes stay generic or pick the clearest). Cigarettes/bidi and biscuits are stock items under "Stock & raw materials".
+
+## Adding people from WhatsApp
+
+Owner-only: Menu → "Budgets, repeats, team" → **Add / manage people**. Tap **Add a person**, pick a role (Staff / Accountant / Manager, with one line on what each can do), then type `Ravi 9876543210`. The person is added at once and the owner gets a tap-to-send `wa.me` invite link (no Meta template needed); the helper only has to send "hi" once to the shop's number. Tapping a person offers **Change role** and **Remove** (removal keeps their old entries; they can be added back). The owner cannot be removed or changed, and nobody can promote themselves. Set `WHATSAPP_DISPLAY_NUMBER` (the shop-facing number, e.g. 9198xxxxxxxx) so the invite text includes a link to the bot.
