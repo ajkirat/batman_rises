@@ -29,3 +29,27 @@ describe("messages", () => {
     expect(t("hi", "line.total_expenses", {})).toContain("{amt}");
   });
 });
+
+// The same code-mixed rules as the Neravu repo (docs/LOCALISATION.md): everyday English business words stay as everyday words,
+// written in the regional script, never replaced by formal vocabulary. This fails if a formal word creeps back in.
+describe("code-mixed glossary", () => {
+  const PURE: Record<"hi" | "kn" | "te" | "ml", Record<string, string>> = {
+    hi: { कर्मचारी: "स्टाफ़", किराया: "रेंट", भुगतान: "पेमेंट", रसीद: "रिसीट", नकद: "कैश" },
+    kn: { ಸಿಬ್ಬಂದಿ: "ಸ್ಟಾಫ್", ಬಾಡಿಗೆ: "ರೆಂಟ್", ಪಾವತಿ: "ಪೇಮೆಂಟ್", ರಸೀದಿ: "ರಿಸೀಟ್", ನಗದು: "ಕ್ಯಾಶ್" },
+    te: { సిబ్బంది: "స్టాఫ్", అద్దె: "రెంట్", చెల్లింపు: "పేమెంట్", రసీదు: "రిసీట్", నగదు: "క్యాష్" },
+    ml: { ജീവനക്കാർ: "സ്റ്റാഫ്", വാടക: "റെന്റ്", രസീത്: "റസീറ്റ്" },
+  };
+  for (const lang of ["hi", "kn", "te", "ml"] as const) {
+    it(`${lang}: everyday business words are not replaced by formal ones`, () => {
+      const bad: string[] = [];
+      for (const [key, v] of Object.entries(MSG)) for (const [pure, use] of Object.entries(PURE[lang])) if (v[lang].includes(pure)) bad.push(`${key}: ${pure} -> ${use}`);
+      for (const [type, v] of Object.entries(TYPE_LABEL)) for (const [pure, use] of Object.entries(PURE[lang])) if (v[lang].includes(pure)) bad.push(`${type}: ${pure} -> ${use}`);
+      expect(bad).toEqual([]);
+    });
+  }
+  it("PIN, UPI and WhatsApp are written in the regional script, not Latin letters (typed commands in quotes may stay)", () => {
+    const bad: string[] = [];
+    for (const [key, v] of Object.entries(MSG)) for (const l of ["hi", "kn", "te", "ml"] as const) if (/\b(PIN|UPI|WhatsApp)\b/.test(v[l].replace(/\{[^}]+\}|https?:\/\/\S+/g, ""))) bad.push(`${key}.${l}`);
+    expect(bad).toEqual([]);
+  });
+});
