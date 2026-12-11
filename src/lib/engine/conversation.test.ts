@@ -516,7 +516,7 @@ describe.skipIf(!up)("budgets and monthly repeats (taps)", () => {
     const menu = await tap(phone, "a:menu");
     expect(rowsOf(menu).length).toBeLessThanOrEqual(10);
     const plan = await tap(phone, rowsOf(menu).find((r) => r.id === "a:plan")!.id);
-    expect(rowsOf(plan).map((r) => r.id)).toEqual(["a:budgets", "a:recs"]);
+    expect(rowsOf(plan).map((r) => r.id)).toEqual(["a:budgets", "a:recs", "a:team"]);
   });
 
   it("a budget is set by tapping a category and typing only the amount", async () => {

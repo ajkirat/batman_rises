@@ -897,7 +897,7 @@ async function handleTeam(env: Env, verb: string, id: string | undefined, role: 
     case "tm": {
       const m = await target();
       if (!m || m.id === env.member.id || m.role === "OWNER") return [{ text: t(lang, "stale") }];
-      return [{ text: t(lang, "team.who", { name: m.name, role: roleName(env, m.role) }), buttons: [{ id: `a:tchg:${m.id}`, title: t(lang, "btn.change_role") }, { id: `a:tdel:${m.id}`, title: t(lang, "btn.remove") }, menuBtn] }];
+      return [{ text: `${m.name} · ${roleName(env, m.role)}`, buttons: [{ id: `a:tchg:${m.id}`, title: t(lang, "btn.change_role") }, { id: `a:tdel:${m.id}`, title: t(lang, "btn.remove") }, menuBtn] }];
     }
     case "tchg": {
       const m = await target();
