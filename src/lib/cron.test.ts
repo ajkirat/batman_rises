@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { dbUp, newBusiness } from "@/test/helpers";
-import { cronAuthorized, kindsFor, maintenance, periodKey, runDaily, sendSummaries } from "./cron";
+import { autoRemind, cronAuthorized, kindsFor, maintenance, periodKey, runDaily, sendSummaries } from "./cron";
 import { handleMessage } from "./engine/conversation";
 import { rawDb } from "./db";
+import { encrypt } from "./crypto";
 import type { OutMsg } from "./engine/respond";
 
 const up = await dbUp();
@@ -82,4 +83,45 @@ describe.skipIf(!up)("cron (real Postgres)", () => {
     expect(a).toHaveProperty("maintenance");
     expect((b as unknown as { DAILY: { sent: number } }).DAILY.sent).toBe(0);
   }, 60_000);
+
+  it("automatic reminders: only when switched on, only to overdue customers with a number, once a week, never after STOP", { timeout: 120_000 }, async () => {
+    const a = await newBusiness("tea_shop");
+    await a.db.business.update({ where: { id: "" }, data: { preferredLanguage: "en" } });
+    await handleMessage({ from: a.phone, messageId: `ar1${Date.now()}`, method: "TEXT", text: "ramesh ko 1500 udhaar diya" });
+    const party = await a.db.party.findFirstOrThrow();
+    await a.db.party.update({ where: { id: party.id }, data: { phoneEnc: encrypt("9876501234") } });
+    // make the credit old enough to count as overdue
+    await a.db.transaction.updateMany({ where: { partyId: party.id }, data: { txnDate: new Date(Date.now() - 30 * 86_400_000) } });
+    const tpl = { name: "udhaar_reminder", langs: ["en"] };
+    const sentTo: { to: string; params: string[] }[] = [];
+    const sendTpl = async (to: string, x: { name: string; lang: string; params: string[] }) => void sentTo.push({ to, params: x.params });
+    const notes: string[] = [];
+    const send = async (_to: string, m: OutMsg[]) => void notes.push(m[0].text);
+
+    await autoRemind(tpl, sendTpl, send); // switched off: nothing
+    expect(sentTo.filter((s) => s.to.endsWith("9876501234"))).toHaveLength(0);
+
+    const on = await handleMessage({ from: a.phone, messageId: `ar2${Date.now()}`, method: "TEXT", text: "auto reminders on" });
+    expect(on[0].text).toMatch(/unavailable|not switched on|ON/);
+    process.env.WHATSAPP_UDHAAR_TEMPLATE = "udhaar_reminder";
+    const on2 = await handleMessage({ from: a.phone, messageId: `ar3${Date.now()}`, method: "TEXT", text: "auto reminders on" });
+    expect(on2[0].text).toMatch(/ON/);
+
+    await autoRemind(tpl, sendTpl, send);
+    const mine = sentTo.filter((s) => s.to.endsWith("9876501234"));
+    expect(mine).toHaveLength(1);
+    expect(mine[0].params[0]).toBe("Ramesh");
+    expect(mine[0].params[2]).toBe("₹1,500");
+    expect(notes.join(" ")).toMatch(/Ramesh/);
+    await autoRemind(tpl, sendTpl, send); // same day: no second send
+    expect(sentTo.filter((s) => s.to.endsWith("9876501234"))).toHaveLength(1);
+
+    // the customer replies STOP: no more, and they are not signed up as a shop
+    const stop = await handleMessage({ from: "919876501234", messageId: `ar4${Date.now()}`, method: "TEXT", text: "STOP" });
+    expect(stop[0].text).toMatch(/not get payment reminders/);
+    expect((await a.db.party.findFirstOrThrow()).remindOptOut).toBe(true);
+    const chat = await handleMessage({ from: "919876501234", messageId: `ar5${Date.now()}`, method: "TEXT", text: "hello" });
+    expect(chat[0].text).toMatch(/automatic payment reminder/);
+    delete process.env.WHATSAPP_UDHAAR_TEMPLATE;
+  });
 });

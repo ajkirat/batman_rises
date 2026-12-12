@@ -224,6 +224,8 @@ model Party {
   nameKey            String // lower-case, no spaces: what we match on
   aliases            String[]  @default([])
   phoneEnc           String?
+  phoneHash          String? // so a customer who replies to an automatic reminder can be recognised (and can say STOP)
+  remindOptOut       Boolean   @default(false)
   monthlySalaryMinor Int?
   notes              String?
   createdAt          DateTime  @default(now())
@@ -231,6 +233,7 @@ model Party {
 
   @@unique([businessId, kind, nameKey])
   @@index([businessId])
+  @@index([phoneHash])
 }
 
 model Transaction {

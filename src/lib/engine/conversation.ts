@@ -32,6 +32,7 @@ import {
   addCustomCategory, addMember, ensureCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
   type Actor, type FoundTxn,
 } from "./ledger";
+import { udhaarTemplate } from "../channels/whatsapp";
 import { receiveDocument, type DocPending } from "./documents";
 import { invalidateLearning, loadContext, recentTxns, validationCtx, vocabMemory, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
@@ -120,7 +121,7 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
   try {
     const member = await findMember(inb.from);
     tm("member", t0);
-    if (!member) return await onboard(inb, now);
+    if (!member) return (await customerReply(inb)) ?? (await onboard(inb, now));
     if (!member.active) return [{ text: t("en", "unregistered") }];
     const biz = member.business;
     const db = forBusiness(biz.id);
@@ -182,6 +183,27 @@ async function logOut(db: TenantDb, memberId: string, out: OutMsg[], lang: Lang)
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Onboarding: a number we do not know gets a business straight away, with no questions. The kind of business is learned from what they record.
+
+const STOP_WORDS = /^\s*(stop|unsubscribe|cancel|no more|band|ruko|रुको|बंद|ನಿಲ್ಲಿಸಿ|ఆపండి|നിർത്തൂ)\W*$/i;
+
+/**
+ * A customer who got an automatic reminder may reply. STOP ends their reminders; anything else gets a short, polite explanation. They are never
+ * signed up as a new shop by accident (only "START" does that).
+ */
+async function customerReply(inb: Inbound): Promise<OutMsg[] | null> {
+  const text = inb.text?.trim() ?? "";
+  if (!inb.from || /^\s*start\W*$/i.test(text)) return null;
+  const hash = phoneHash(inb.from);
+  const parties = await rawDb.party.findMany({ where: { phoneHash: hash }, select: { id: true, businessId: true, business: { select: { preferredLanguage: true } } } });
+  if (!parties.length) return null;
+  const lang = ((parties[0].business.preferredLanguage as Lang | null) ?? detectLanguage(text).lang ?? "en") as Lang;
+  if (STOP_WORDS.test(text)) {
+    await rawDb.party.updateMany({ where: { phoneHash: hash }, data: { remindOptOut: true } });
+    for (const p of parties) await rawDb.auditLog.create({ data: { businessId: p.businessId, actorId: null, actorName: "customer", channel: "whatsapp", action: "udhaar.optout", entityType: "Party", entityId: p.id } });
+    return [{ text: t(lang, "cust.stop_ok") }];
+  }
+  return [{ text: t(lang, "cust.info") }];
+}
 
 async function onboard(inb: Inbound, _now: Date): Promise<OutMsg[]> {
   const text = inb.text?.trim() ?? "";
@@ -1024,7 +1046,7 @@ async function answerPhone(env: Env, pendingId: string, p: PhoneP, inb: Inbound)
   if (!(await claim(env, pendingId))) return [{ text: t(env.lang, "stale") }];
   const party = (await loadParties(env.db)).find((x) => x.id === p.phoneFor);
   if (!party) return [{ text: t(env.lang, "stale") }];
-  await env.db.party.update({ where: { id: party.id }, data: { phoneEnc: encrypt(digits) } });
+  await env.db.party.update({ where: { id: party.id }, data: { phoneEnc: encrypt(digits), phoneHash: phoneHash(digits), remindOptOut: false } });
   await audit(env.db, env.actor, "party.phone_set", "Party", party.id, null, null);
   return [{ ...(await reminderLink(env, party.id, party.name, party.receivableMinor, digits)), buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
 }
@@ -1135,6 +1157,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
     case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":
       return handlePlan(env, verb, arg, arg2, arg3);
     case "team": case "tm": case "tadd": case "tnew": case "tchg": case "tset": case "tdel": return handleTeam(env, verb, arg, arg2);
+    case "autoremind": return handleAutoRemind(env, arg === "on" || arg === "off" ? arg : "show");
     case "udhaar": case "party": case "gotpay": case "ipaid": case "settle": case "gave": case "remind": case "remindall": case "newudhaar": return handleUdhaar(env, verb, arg, arg2);
     case "mode": {
       const f = await mine(arg);
@@ -1331,6 +1354,31 @@ async function receiptPicture(env: Env, q: QuerySpec): Promise<OutMsg | null> {
   }
 }
 
+const autoRemindOn = (env: Env) => !!(env.biz.settings as { autoRemind?: boolean } | null)?.autoRemind;
+
+/** "auto reminders", "auto reminders on", "turn off auto reminders": show or change the automatic customer reminders. */
+function autoRemindCommand(env: Env, text: string): Promise<OutMsg[]> | null {
+  const m = text.trim().match(/^(?:turn\s+)?(?:(on|off)\s+)?(?:auto(?:matic)?[\s-]*)remind(?:er)?s?(?:\s+(on|off))?\W*$/i);
+  if (!m) return null;
+  return handleAutoRemind(env, ((m[1] ?? m[2]) as string | undefined)?.toLowerCase() ?? "show");
+}
+
+async function handleAutoRemind(env: Env, arg: string): Promise<OutMsg[]> {
+  const { lang } = env;
+  if (!can(env.member.role, "settings")) return [{ text: t(lang, "perm.denied") }];
+  if (!udhaarTemplate()) return [{ text: t(lang, "ar.unavailable") }];
+  const on = autoRemindOn(env);
+  if (arg === "show") return [{ text: t(lang, on ? "ar.on" : "ar.off", { days: OVERDUE_DAYS }), buttons: [{ id: `a:autoremind:${on ? "off" : "on"}`, title: t(lang, on ? "btn.ar_off" : "btn.ar_on") }] }];
+  const next = arg === "on";
+  if (next !== on) {
+    const settings = { ...((env.biz.settings as Record<string, unknown> | null) ?? {}), autoRemind: next };
+    await rawDb.business.update({ where: { id: env.biz.id }, data: { settings: settings as Prisma.InputJsonValue } });
+    env.biz.settings = settings as typeof env.biz.settings;
+    await audit(env.db, env.actor, "business.auto_remind", "Business", env.biz.id, { from: on }, { to: next });
+  }
+  return [{ text: t(lang, next ? "ar.on" : "ar.off", { days: OVERDUE_DAYS }) }];
+}
+
 /** "again", "one more", "milk again": do that entry once more, dated today. */
 async function repeatLast(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
   if (!can(env.member.role, "record")) return null;
@@ -1382,6 +1430,8 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   }
   const text = env.text;
   if (!text) return [{ text: t(env.lang, "unknown") }];
+  const ar = autoRemindCommand(env, text);
+  if (ar) return ar;
   const fu = await followUpLast(env, text);
   if (fu) return fu;
   const talk = (await quantityForLast(env, text)) ?? (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));

@@ -110,6 +110,22 @@ async function uploadImage(bytes: Buffer, mime: string, phoneNumberId?: string |
   return id;
 }
 
+/** The approved message template for automatic payment reminders (set in Meta Business Manager). Null = automatic reminders are not available yet. */
+export const udhaarTemplate = (): { name: string; langs: string[] } | null => {
+  const name = process.env.WHATSAPP_UDHAAR_TEMPLATE?.trim();
+  return name ? { name, langs: (process.env.WHATSAPP_UDHAAR_TEMPLATE_LANGS ?? "en").split(",").map((x) => x.trim()).filter(Boolean) } : null;
+};
+
+/** Send an approved template (the only kind of message WhatsApp lets a business start). Body variables are plain text. */
+export async function sendTemplate(to: string, tpl: { name: string; lang: string; params: string[] }, phoneNumberId?: string | null): Promise<void> {
+  if (!whatsappConfigured()) throw new Error("WhatsApp not configured");
+  const clean = (s: string) => s.replace(/[\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, 200) || "-";
+  await post(`${phoneId(phoneNumberId)}/messages`, {
+    messaging_product: "whatsapp", recipient_type: "individual", to, type: "template",
+    template: { name: tpl.name, language: { code: tpl.lang }, components: [{ type: "body", parameters: tpl.params.map((p) => ({ type: "text", text: clean(p) })) }] },
+  });
+}
+
 /** Blue ticks, plus the typing indicator so the shopkeeper knows we are working on it. Failure is harmless. */
 export async function markReadTyping(waMessageId: string, phoneNumberId?: string | null): Promise<void> {
   if (!whatsappConfigured()) return;
