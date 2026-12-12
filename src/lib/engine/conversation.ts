@@ -8,7 +8,7 @@ import { rawDb } from "../db";
 import { endOfMonth, startOfMonth, todayIn, type DateStr } from "../dates";
 import { LANGS, LANG_NAMES, PAYMENT_MODES, type Lang, type PaymentMode, type TxnType } from "../domain";
 import { isDue, OVERDUE_DAYS, udhaarBook } from "./udhaar";
-import { spendByCategory } from "./analytics";
+import { contribution, spendByCategory } from "./analytics";
 import { budgetStatuses, newBudgetAlerts } from "./budgets";
 import { clarifyTip, coachOf, featureTip, learn, markUsed, undoStruggle, type Coach, type Feature, type Signals } from "./coach";
 import { forBusiness, type TenantDb } from "../tenant-db";
@@ -25,7 +25,7 @@ import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey, priceKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
 import { blankDraft, type Draft, type Interpretation, type QuerySpec, type Target } from "../nlu/schema";
-import { PERIOD_NAMES, resolvePeriod, shortDate, type Period } from "../dates";
+import { addDays, PERIOD_NAMES, resolvePeriod, shortDate, type Period } from "../dates";
 import { cardForPeriod } from "./summary-card";
 import { normalize } from "../text";
 import {
@@ -36,7 +36,7 @@ import { udhaarTemplate } from "../channels/whatsapp";
 import { receiveDocument, type DocPending } from "./documents";
 import { invalidateLearning, loadContext, recentTxns, validationCtx, vocabMemory, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
-import { TYPE_LABEL } from "../lang/messages";
+import { MODE_LABEL, TYPE_LABEL } from "../lang/messages";
 import { labelFor, optTitle, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
 import { findCategory, findParty, normalizeType, validateDraft, type Question, type Resolved } from "./validate";
 
@@ -86,7 +86,7 @@ type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | nul
 type PhoneP = { phoneFor: string };
 type TeamP = { teamRole: "MANAGER" | "ACCOUNTANT" | "STAFF" };
 const TEAM_ROLES = ["STAFF", "ACCOUNTANT", "MANAGER"] as const;
-type TypedAmountP = { budgetFor?: string; recNew?: string; recOnce?: string; cashCount?: boolean };
+type TypedAmountP = { editAmount?: string; budgetFor?: string; recNew?: string; recOnce?: string; cashCount?: boolean };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
 type Learn = { slug: string; alias: string };
@@ -284,7 +284,7 @@ async function answerPending(env: Env, p: { id: string; kind: string; payload: P
     case "CLARIFY":
       if ((payload as TeamP).teamRole) return answerTeam(env, p.id, payload as TeamP, inb);
       if ((payload as { phoneFor?: string }).phoneFor) return answerPhone(env, p.id, payload as PhoneP, inb);
-      if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).cashCount || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
+      if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).editAmount || (payload as TypedAmountP).cashCount || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
       return answerClarify(env, p.id, payload as ClarifyP, a, inb);
     case "CONFIRM_TXNS": return answerConfirm(env, p.id, payload as ConfirmP, a);
     case "CONFIRM_EDIT": return answerEditPick(env, p.id, payload as EditP, a);
@@ -358,7 +358,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
   const buttons = ids.length === 1 && !first.categorySlug
     ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, ...(settlement ? [{ id: `a:mode:${ids[0]}:UPI`, title: t(env.lang, "btn.by_upi") }] : []), { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : ids.length === 1
-    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:cat:${ids[0]}:0`, title: t(env.lang, "btn.change_cat") }, flippable(first) ? { id: `a:flip:${ids[0]}`, title: t(env.lang, first.type === "INCOME" ? "btn.flip_to_exp" : "btn.flip_to_sale") } : { id: "a:menu", title: t(env.lang, "btn.menu") }]
+    ? [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo") }, { id: `a:chg:${ids[0]}`, title: t(env.lang, "btn.change") }, flippable(first) ? { id: `a:flip:${ids[0]}`, title: t(env.lang, first.type === "INCOME" ? "btn.flip_to_exp" : "btn.flip_to_sale") } : { id: "a:menu", title: t(env.lang, "btn.menu") }]
     : [{ id: `a:undo:${list}`, title: t(env.lang, "btn.undo_all") }, { id: `a:fix:${list}`, title: t(env.lang, "btn.fix_one") }, { id: "a:menu", title: t(env.lang, "btn.menu") }];
   const out: OutMsg[] = [{ text, buttons }];
   // Budget warnings go to whoever may see the numbers, and only for entries dated this month
@@ -810,21 +810,51 @@ async function answerTypedAmount(env: Env, pendingId: string, p: TypedAmountP, i
   const lang = env.lang;
   const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
   if (p.cashCount) return recordCashCount(env, minor);
-  if (p.budgetFor) {
-    const slug = p.budgetFor === "total" ? null : p.budgetFor;
-    const existing = await env.db.budget.findFirst({ where: { categorySlug: slug } });
-    const b = existing ? await env.db.budget.update({ where: { id: existing.id }, data: { limitMinor: minor } }) : await env.db.budget.create({ data: { businessId: "", categorySlug: slug, limitMinor: minor } });
-    await audit(env.db, env.actor, existing ? "budget.changed" : "budget.created", "Budget", b.id, existing ? { limitMinor: existing.limitMinor } : null, { categorySlug: slug, limitMinor: minor });
-    const st = (await budgetStatuses(env.db, env.today)).find((x) => x.id === b.id)!;
-    return [{ text: t(lang, "bud.saved", { name: budgetName(env, slug), limit: formatINR(minor), used: formatINR(st.usedMinor), pct: st.pct }), buttons: [menuBtn] }];
+  if (p.editAmount) {
+    const f = await getLiveTxn(env.db, p.editAmount);
+    if (!f) return [{ text: t(lang, "stale") }];
+    const r = applyChange(env, f, { amount: minor / 100, category: null, party: null, date: null, description: null });
+    if (r === null) return [{ text: t(lang, "edit.notfound") }];
+    if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
+    return gateFor(env, f, minor) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next }) : execEdit(env, f.id, r.next);
   }
-  if (p.recNew) {
-    const days = [1, 5, 10, 15, 20, 25, 28];
-    return [{ text: t(lang, "rec.ask_day"), list: { button: t(lang, "btn.choose"), rows: days.map((d) => ({ id: `a:rday:${p.recNew}:${minor}:${d}`, title: t(lang, "rec.day", { n: d }) })) } }];
-  }
+  if (p.budgetFor) return saveBudget(env, p.budgetFor, minor);
+  if (p.recNew) return dayList(env, p.recNew, minor);
   const rec = await env.db.recurring.findFirst({ where: { id: p.recOnce } });
   if (!rec) return [{ text: t(lang, "stale") }];
   return recordRecurring(env, rec, minor);
+}
+
+function dayList(env: Env, slug: string, minor: number): OutMsg[] {
+  const days = [1, 5, 10, 15, 20, 25, 28];
+  return [{ text: t(env.lang, "rec.ask_day"), list: { button: t(env.lang, "btn.choose"), rows: days.map((d) => ({ id: `a:rday:${slug}:${minor}:${d}`, title: t(env.lang, "rec.day", { n: d }) })) } }];
+}
+
+async function saveBudget(env: Env, budgetFor: string, minor: number): Promise<OutMsg[]> {
+  const lang = env.lang;
+  const slug = budgetFor === "total" ? null : budgetFor;
+  const existing = await env.db.budget.findFirst({ where: { categorySlug: slug } });
+  const b = existing ? await env.db.budget.update({ where: { id: existing.id }, data: { limitMinor: minor } }) : await env.db.budget.create({ data: { businessId: "", categorySlug: slug, limitMinor: minor } });
+  await audit(env.db, env.actor, existing ? "budget.changed" : "budget.created", "Budget", b.id, existing ? { limitMinor: existing.limitMinor } : null, { categorySlug: slug, limitMinor: minor });
+  const st = (await budgetStatuses(env.db, env.today)).find((x) => x.id === b.id)!;
+  return [{ text: t(lang, "bud.saved", { name: budgetName(env, slug), limit: formatINR(minor), used: formatINR(st.usedMinor), pct: st.pct }), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }];
+}
+
+/** What this shop usually spends on something per month (last 3 full months), as three round amounts: a little less, about usual, a little more. Empty without history. */
+async function budgetSuggestions(env: Env, slug: string | null): Promise<number[]> {
+  const first = addDays(`${env.today.slice(0, 7)}-01`, -92).slice(0, 7) + "-01";
+  const rows = await loadRows(env.db, { from: first, to: addDays(`${env.today.slice(0, 7)}-01`, -1) });
+  const byMonth = new Map<string, number>();
+  for (const r of rows) {
+    const c = contribution(r);
+    const spend = slug === null || r.categorySlug === slug ? c.purchases + c.opex + c.salary : 0;
+    if (spend > 0) byMonth.set(r.date.slice(0, 7), (byMonth.get(r.date.slice(0, 7)) ?? 0) + spend);
+  }
+  if (!byMonth.size) return [];
+  const avg = [...byMonth.values()].reduce((s, x) => s + x, 0) / byMonth.size;
+  const step = avg < 200_000 ? 10_000 : 50_000; // nearest ₹100 below ₹2,000, else nearest ₹500
+  const round = (x: number) => Math.max(step, Math.round(x / step) * step);
+  return [...new Set([round(avg * 0.9), round(avg), round(avg * 1.1)])].sort((x, y) => x - y);
 }
 
 type RecRow = { id: string; categorySlug: string; type: string; amountMinor: number; dayOfMonth: number; partyName: string | null; paymentMode: string | null; lastPeriod: string | null };
@@ -891,7 +921,15 @@ async function handlePlan(env: Env, verb: string, arg: string | undefined, arg2:
     case "bset": {
       if (arg !== "total" && !slugOk(arg)) return [{ text: t(lang, "stale") }];
       await createPending(env, "CLARIFY", { budgetFor: arg } satisfies TypedAmountP);
-      return [{ text: t(lang, "bud.ask", { name: budgetName(env, arg === "total" ? null : arg!) }) }];
+      const sug = await budgetSuggestions(env, arg === "total" ? null : arg!);
+      if (!sug.length) return [{ text: t(lang, "bud.ask", { name: budgetName(env, arg === "total" ? null : arg!) }) }];
+      // the typed amount still works; these are the shop's own usual figures one tap away
+      return [{ text: t(lang, "bud.ask_chips", { name: budgetName(env, arg === "total" ? null : arg!) }), buttons: sug.map((m) => ({ id: `a:bamt:${arg}:${m}`, title: formatINR(m) })) }];
+    }
+    case "bamt": {
+      const minor = Number(arg2);
+      if ((arg !== "total" && !slugOk(arg)) || !Number.isInteger(minor) || minor <= 0) return [{ text: t(lang, "stale") }];
+      return saveBudget(env, arg!, minor);
     }
     case "bshow": {
       const b = (await budgetStatuses(env.db, env.today)).find((x) => x.id === arg);
@@ -918,7 +956,14 @@ async function handlePlan(env: Env, verb: string, arg: string | undefined, arg2:
     case "rset": {
       if (!slugOk(arg)) return [{ text: t(lang, "stale") }];
       await createPending(env, "CLARIFY", { recNew: arg } satisfies TypedAmountP);
-      return [{ text: t(lang, "rec.ask", { name: budgetName(env, arg!) }) }];
+      const last = await env.db.transaction.findFirst({ where: { status: "CONFIRMED", reversesId: null, reversedAt: null, type: { in: ["EXPENSE", "PURCHASE"] }, category: { slug: arg } }, orderBy: { txnDate: "desc" }, select: { amountMinor: true } });
+      if (!last) return [{ text: t(lang, "rec.ask", { name: budgetName(env, arg!) }) }];
+      return [{ text: t(lang, "rec.ask_chips", { name: budgetName(env, arg!), last: formatINR(last.amountMinor) }), buttons: [{ id: `a:ramt:${arg}:${last.amountMinor}`, title: formatINR(last.amountMinor) }] }];
+    }
+    case "ramt": {
+      const minor = Number(arg2);
+      if (!slugOk(arg) || !Number.isInteger(minor) || minor <= 0) return [{ text: t(lang, "stale") }];
+      return dayList(env, arg!, minor);
     }
     case "rday": {
       const minor = Number(arg2), day = Number(arg3);
@@ -1174,7 +1219,7 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
     case "menu": return [menuList(env, t(lang, "menu.head"))];
     case "howto": return [{ text: t(lang, "howto.examples"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }];
     case "tour": return handleTour(env, arg);
-    case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip":
+    case "plan": case "budgets": case "bnew": case "bset": case "bshow": case "bdel": case "recs": case "rnew": case "rset": case "rday": case "rshow": case "rdel": case "recgo": case "recamt": case "recskip": case "bamt": case "ramt":
       return handlePlan(env, verb, arg, arg2, arg3);
     case "team": case "tm": case "tadd": case "tnew": case "tchg": case "tset": case "tdel": return handleTeam(env, verb, arg, arg2);
     case "autoremind": return handleAutoRemind(env, arg === "on" || arg === "off" ? arg : "show");
@@ -1242,6 +1287,70 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
         ? (groupOfWords(f.description ?? "")?.group ?? "other_expense")
         : (() => { const p = productOf(f.description ?? ""); return p ? incomeFor(p, have) : "sales"; })();
       const r = applyChange(env, f, { amount: null, category: have.has(target) ? target : toExpense ? "other_expense" : "sales", party: null, date: null, description: null });
+      if (r === null) return [{ text: t(lang, "edit.notfound") }];
+      if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
+      return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next }) : execEdit(env, f.id, r.next);
+    }
+    case "chg": {
+      const f = await mine(arg);
+      if (f === "denied" || !can(role, "edit")) return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      const rows = [
+        { id: `a:cat:${f.id}:0`, title: t(lang, "chg.category") },
+        { id: `a:chamt:${f.id}`, title: t(lang, "chg.amount") },
+        { id: `a:chmode:${f.id}`, title: t(lang, "chg.mode") },
+        { id: `a:chdate:${f.id}`, title: t(lang, "chg.date") },
+        { id: `a:chparty:${f.id}`, title: t(lang, "chg.person") },
+        ...(flippable(f) ? [{ id: `a:flip:${f.id}`, title: t(lang, f.type === "INCOME" ? "btn.flip_to_exp" : "btn.flip_to_sale") }] : []),
+      ];
+      return [{ text: t(lang, "chg.what", { line: toLine(env, f) }), list: { button: t(lang, "btn.choose"), rows } }];
+    }
+    case "chamt": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      await createPending(env, "CLARIFY", { editAmount: f.id } satisfies TypedAmountP);
+      return [{ text: t(lang, "chg.ask_amount", { line: toLine(env, f) }) }];
+    }
+    case "chmode": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "chg.pick_mode"), list: { button: t(lang, "btn.choose"), rows: (["CASH", "UPI", "CARD", "BANK"] as const).map((m) => ({ id: `a:mode:${f.id}:${m}`, title: MODE_LABEL[m][lang] })) } }];
+    }
+    case "chdate": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "chg.pick_date"), buttons: [
+        { id: `a:setdate:${f.id}:${env.today}`, title: t(lang, "qf.today") },
+        { id: `a:setdate:${f.id}:${addDays(env.today, -1)}`, title: t(lang, "qf.yesterday") },
+        { id: `a:setdate:${f.id}:${addDays(env.today, -2)}`, title: t(lang, "chg.two_days") },
+      ] }];
+    }
+    case "setdate": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f || !/^\d{4}-\d{2}-\d{2}$/.test(arg2 ?? "") || arg2 > env.today) return [{ text: t(lang, "stale") }];
+      const r = applyChange(env, f, { amount: null, category: null, party: null, date: arg2, description: null });
+      if (r === null) return [{ text: t(lang, "edit.notfound") }];
+      if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
+      return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next }) : execEdit(env, f.id, r.next);
+    }
+    case "chparty": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      if (!f) return [{ text: t(lang, "stale") }];
+      const people = env.ctx.parties.slice(0, 9);
+      if (!people.length) return [withMenu({ text: t(lang, "chg.no_people") }, env)];
+      return [{ text: t(lang, "chg.pick_person"), list: { button: t(lang, "btn.choose"), rows: people.map((p) => ({ id: `a:setparty:${f.id}:${p.id}`, title: Array.from(p.name).slice(0, 24).join("") })) } }];
+    }
+    case "setparty": {
+      const f = await mine(arg);
+      if (f === "denied") return [{ text: t(lang, "perm.denied") }];
+      const p = env.ctx.parties.find((x) => x.id === arg2);
+      if (!f || !p) return [{ text: t(lang, "stale") }];
+      const r = applyChange(env, f, { amount: null, category: null, party: p.name, date: null, description: null });
       if (r === null) return [{ text: t(lang, "edit.notfound") }];
       if (r === "same") return [withMenu({ text: t(lang, "edit.same", { amt: formatINR(f.amountMinor) }) }, env)];
       return gateFor(env, f) ? askStepUp(env, { action: "edit", txnId: f.id, next: r.next }) : execEdit(env, f.id, r.next);

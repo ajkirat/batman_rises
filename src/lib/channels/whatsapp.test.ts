@@ -80,3 +80,11 @@ describe.skipIf(!up)("webhook processing (real Postgres)", () => {
     expect(await db.transaction.count()).toBe(0);
   });
 });
+
+describe("shared contact cards", () => {
+  it("become the same words as typing 'name number'", () => {
+    const parsed = parsePayload(payload([{ id: "c1", from: "919800000001", type: "contacts", contacts: [{ name: { formatted_name: "Ravi Kumar" }, phones: [{ phone: "+91 98765 43210", wa_id: "919876543210" }] }] }]));
+    expect(parsed[0].input.method).toBe("TEXT");
+    expect(parsed[0].input.text).toBe("Ravi Kumar 919876543210");
+  });
+});

@@ -31,6 +31,7 @@ type WaMessage = {
   audio?: { id: string; mime_type?: string };
   image?: { id: string; mime_type?: string; caption?: string };
   document?: { id: string; mime_type?: string; caption?: string };
+  contacts?: { name?: { formatted_name?: string }; phones?: { phone?: string; wa_id?: string }[] }[];
 };
 type Payload = { entry?: { changes?: { value?: { metadata?: { phone_number_id?: string }; contacts?: { wa_id: string; profile?: { name?: string } }[]; messages?: WaMessage[] } }[] }[] };
 
@@ -55,6 +56,14 @@ export function parsePayload(body: unknown): Parsed[] {
           case "audio": out.push({ waMessageId: m.id, phoneNumberId, media: { id: m.audio!.id, mime: m.audio?.mime_type ?? null }, input: { ...base, method: "VOICE", text: null } }); break;
           case "image": out.push({ waMessageId: m.id, phoneNumberId, media: { id: m.image!.id, mime: m.image?.mime_type ?? null }, input: { ...base, method: "IMAGE", text: m.image?.caption ?? null } }); break;
           case "document": out.push({ waMessageId: m.id, phoneNumberId, media: { id: m.document!.id, mime: m.document?.mime_type ?? null }, input: { ...base, method: "DOCUMENT", text: m.document?.caption ?? null } }); break;
+          case "contacts": {
+            // a shared contact card stands in for typing "name number": the engine reads it exactly as it would the typed words
+            const card = m.contacts?.[0];
+            const num = card?.phones?.[0]?.wa_id ?? card?.phones?.[0]?.phone ?? "";
+            const name = (card?.name?.formatted_name ?? "").replace(/\d/g, "").trim();
+            out.push({ waMessageId: m.id, phoneNumberId, media: null, input: { ...base, method: "TEXT", text: num ? `${name} ${num}`.trim() : null } });
+            break;
+          }
           default: out.push({ waMessageId: m.id, phoneNumberId, media: null, input: { ...base, method: "TEXT", text: null } }); // stickers, location etc.: the engine answers politely
         }
       }

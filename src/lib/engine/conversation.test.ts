@@ -300,10 +300,10 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
   const rowId = (r: OutMsg[], i: number) => r.find((x) => x.list)!.list!.rows[i].id;
   const btn = (r: OutMsg[], title: RegExp) => r.find((x) => x.buttons)!.buttons!.find((b) => title.test(b.title))!.id;
 
-  it("every recorded reply carries Undo, Change category and Menu buttons", async () => {
+  it("every recorded reply carries Undo, Change… and Menu buttons", async () => {
     const { phone } = await newBusiness("tea_shop");
     const r = await send(phone, "milk 300");
-    expect(r[0].buttons!.map((b) => b.title)).toEqual(["Undo", "Change category", "Menu"]);
+    expect(r[0].buttons!.map((b) => b.title)).toEqual(["Undo", "Change…", "Menu"]);
     const multi = await send(phone, "sugar 100, petrol 50");
     expect(multi[0].buttons!.map((b) => b.title)).toEqual(["Undo all", "Fix one", "Menu"]);
   });
@@ -329,7 +329,8 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
     const { phone, db } = await newBusiness("tea_shop");
     const q = await send(phone, "newspaper 30");
     const r = await tap(phone, q[0].buttons![1].id);
-    const list = await tap(phone, btn(r, /Change category/));
+    const chg = await tap(phone, btn(r, /Change…/));
+    const list = await tap(phone, chg[0].list!.rows.find((x) => x.title === "Category")!.id);
     expect(list[0].list!.rows.length).toBeGreaterThan(3);
     const cupsRow = list[0].list!.rows.find((x) => x.id.endsWith(":supplies"))!;
     expect(all(await tap(phone, cupsRow.id))).toContain("Updated");
@@ -1455,5 +1456,62 @@ describe.skipIf(!up)("talking like a person", () => {
     await tap(phone, btns[1].id);
     expect(all(await send(phone, "250"))).toMatch(/Counted ₹250/);
     expect(await db.cashCount.count()).toBe(2);
+  });
+
+  it("'Change…' opens a list, and each choice is a tap: amount, payment mode, date", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const rec = await send(phone, "milk 300");
+    const chg = rec[0].buttons!.find((b) => b.id.startsWith("a:chg:"))!;
+    const menu = await tap(phone, chg.id);
+    const rows = menu[0].list!.rows;
+    expect(rows.map((r) => r.title)).toEqual(expect.arrayContaining(["Category", "Amount", "How it was paid", "Date", "Person"]));
+    // amount: tap, then type the right number
+    await tap(phone, rows.find((r) => r.id.startsWith("a:chamt:"))!.id);
+    expect(all(await send(phone, "350"))).toMatch(/Updated/);
+    // payment mode: tap Change…, How it was paid, UPI
+    const cur = async () => (await live(db))[0].id; // each change is a reversal plus a new entry, so the id moves on
+    const modes = await tap(phone, `a:chmode:${await cur()}`);
+    expect(modes[0].list!.rows).toHaveLength(4);
+    await tap(phone, modes[0].list!.rows.find((r) => r.id.endsWith(":UPI"))!.id);
+    // date: yesterday
+    const dates = await tap(phone, `a:chdate:${await cur()}`);
+    expect(dates[0].buttons).toHaveLength(3);
+    await tap(phone, dates[0].buttons![1].id);
+    const row = (await live(db))[0];
+    expect([row.amountMinor, row.paymentMode]).toEqual([35000, "UPI"]);
+    expect(row.txnDate.getTime()).toBeLessThan(Date.now() - 12 * 3_600_000);
+  });
+
+  it("'Change… Person' lists the people in the book and attaches the one tapped", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "ramesh ko 500 udhaar diya");
+    await send(phone, "sugar 200");
+    const sugar = (await live(db)).find((x) => x.partyId === null)!;
+    const list = await tap(phone, `a:chparty:${sugar.id}`);
+    const pick = list[0].list!.rows.find((r) => /ramesh/i.test(r.title))!;
+    expect(all(await tap(phone, pick.id))).toMatch(/Updated|बदल/);
+    expect((await db.transaction.findFirstOrThrow({ where: { id: { not: undefined }, reversedAt: null, reversesId: null, description: { equals: "Sugar", mode: "insensitive" } } })).partyId).not.toBeNull();
+  });
+
+  it("a budget offers the shop's usual monthly figure as buttons, and a tap saves it", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 3000");
+    await db.transaction.updateMany({ data: { txnDate: new Date(Date.now() - 40 * 86_400_000) } });
+    const slug = (await db.category.findFirstOrThrow({ where: { txns: { some: {} } } })).slug;
+    const ask = await tap(phone, `a:bset:${slug}`);
+    const btns = ask[0].buttons!;
+    expect(btns.map((b) => b.title)).toEqual(["₹2,500", "₹3,000", "₹3,500"]);
+    expect(all(await tap(phone, btns[1].id))).toMatch(/₹3,000/);
+    expect((await db.budget.findFirstOrThrow()).limitMinor).toBe(300000);
+  });
+
+  it("a monthly repeat offers last time's amount", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 4000");
+    const slug = (await db.category.findFirstOrThrow({ where: { txns: { some: {} } } })).slug;
+    const ask = await tap(phone, `a:rset:${slug}`);
+    expect(ask[0].buttons![0].title).toBe("₹4,000");
+    const days = await tap(phone, ask[0].buttons![0].id);
+    expect(days[0].list!.rows).toHaveLength(7);
   });
 });
