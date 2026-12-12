@@ -19,6 +19,8 @@ import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
+import { applyMemory, itemKey } from "../nlu/memory";
+import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
 import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
@@ -27,7 +29,7 @@ import {
   type Actor, type FoundTxn,
 } from "./ledger";
 import { receiveDocument, type DocPending } from "./documents";
-import { loadContext, recentTxns, validationCtx, type BizContext } from "./context";
+import { loadContext, recentTxns, validationCtx, vocabMemory, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
 import { TYPE_LABEL } from "../lang/messages";
 import { labelFor, optTitle, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
@@ -124,7 +126,7 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     const sensitive = pending?.kind === "STEP_UP";
     await db.message.create({ data: { businessId: "", memberId: member.id, direction: "IN", waMessageId: inb.messageId, kind: inb.buttonId ? "button" : inb.method.toLowerCase(), language: det?.lang ?? null, textEnc: !sensitive && text ? encrypt(text) : null } });
 
-    const ctx = await loadContext(db, { today, businessType: biz.type });
+    const ctx = await loadContext(db, { today, businessType: biz.type, vocab: (biz.settings as { vocab?: unknown } | null)?.vocab });
     const hints = (await db.message.count({ where: { direction: "OUT" } })) < 8;
     const env: Env = { db, biz, member, actor: { id: member.id, name: member.name, channel: "whatsapp" }, lang, today, now, ctx, hints, text, deps };
 
@@ -632,11 +634,37 @@ async function coachSignals(env: Env): Promise<Signals> {
   return { credit, repeatedCategory: spendByCategory(month).some((x) => x.count >= 4) };
 }
 
+/** "I sell tea, veg puff. I buy milk, sugar." in one note: remember each item as a sale or an expense for this shop, once and for all. */
+async function learnFromNarration(env: Env, text: string): Promise<OutMsg[]> {
+  const n = await readNarration(text);
+  const keyed = (list: string[]) => list.map((x) => ({ x, key: itemKey(x) })).filter((e): e is { x: string; key: string } => !!e.key);
+  const sells = n ? keyed(n.sells) : [];
+  const buys = n ? keyed(n.buys) : [];
+  if (!sells.length && !buys.length) return [{ text: t(env.lang, "teach.none") }];
+  const settings = (env.biz.settings as Record<string, unknown> | null) ?? {};
+  const vocab: Record<string, string> = { ...((settings.vocab as Record<string, string> | undefined) ?? {}) };
+  for (const e of sells) vocab[e.key] = "sale";
+  for (const e of buys) vocab[e.key] = "expense"; // said on both sides: what they buy wins, since selling something bought-in is rarer than the reverse
+  const keep = Object.fromEntries(Object.entries(vocab).slice(-400));
+  const next = { ...settings, vocab: keep };
+  await rawDb.business.update({ where: { id: env.biz.id }, data: { settings: next as Prisma.InputJsonValue } });
+  env.biz.settings = next as typeof env.biz.settings;
+  env.ctx.nlu.memory = { ...vocabMemory(keep), ...env.ctx.nlu.memory };
+  await setCoach(env, { ...getCoach(env), teach: "done" });
+  const show = (l: { x: string }[]) => (l.length ? l.slice(0, 15).map((e) => capitalize(e.x)).join(", ") : "-");
+  return [withMenu({ text: t(env.lang, "teach.done", { n: new Set([...sells, ...buys].map((e) => e.key)).size, sells: show(sells), buys: show(buys) }) }, env)];
+}
+
 /** After something was recorded: learn from it, and at most one soft tip, only when it is likely to help this person. */
 async function tipAfterRecording(env: Env, batch: Batch, saved: SavedItem[]): Promise<OutMsg[]> {
   const before = getCoach(env);
   if (before.tour === "undo") return []; // the walk-through is running
   const sd = signupDays(env);
+  // the first time a word was unknown: one friendly, one-time way to teach the app everything at once
+  if (batch.asked?.includes("item") && !before.teach) {
+    await setCoach(env, { ...before, teach: "offered", lastTipOn: env.today });
+    return [{ text: t(env.lang, "tip.teach") }];
+  }
   const c = learn(before, batch.asked ?? [], sd);
   const first = saved[0];
   const example: Record<string, string | number> = {
@@ -1142,6 +1170,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   }
   const text = env.text;
   if (!text) return [{ text: t(env.lang, "unknown") }];
+  if (can(env.member.role, "record") && looksLikeNarration(text) && (getCoach(env).teach === "offered" || (hasCue(text).sell && hasCue(text).buy))) return learnFromNarration(env, text);
   const i = await interpret(text, env.ctx.nlu);
   if (!env.biz.preferredLanguage && i.language && !detectLanguage(text).lang) env.lang = i.language;
   const lang = env.lang;
@@ -1157,9 +1186,11 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
       if (frag?.kind === "known_party") return handleUdhaar(env, "party", frag.partyId, undefined);
       if (frag && can(role, "record")) {
         const prod = frag.kind === "item_word" ? productOf(frag.word) : null;
+        const known = frag.kind === "item_word" && !prod ? applyMemory({ intent: "record", language: null, confidence: 0.8, drafts: [{ ...blankDraft(), description: frag.word, ambiguity: "item" as const, confidence: 0.8 }] } as never, frag.word, env.ctx.cats, env.ctx.nlu.memory).drafts[0] : null;
         const draft = frag.kind === "draft" ? frag.draft
+          : known && known.type ? known
           : prod ? { ...blankDraft(), type: "INCOME" as const, category: incomeFor(prod, new Set(env.ctx.cats.map((c) => c.slug))), description: prod.name, confidence: 0.85 }
-          : { ...blankDraft(), type: "EXPENSE" as const, description: frag.word, confidence: 0.8 };
+          : { ...blankDraft(), type: null, ambiguity: "item" as const, description: frag.word, confidence: 0.8 };
         return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }] });
       }
       return [withMenu({ text: t(lang, "unknown") }, env)];

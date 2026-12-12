@@ -131,7 +131,7 @@ export function renderRecorded(items: SavedItem[], dayRows: TxnRow[], o: { lang:
 const QKEY: Record<Question["kind"], MsgKey> = {
   amount: "ask.amount", payee: "ask.payee", advance_role: "ask.advance_role", type: "ask.type", party: "ask.party", refund: "ask.refund", transfer: "ask.transfer",
   withdraw: "ask.withdraw", personal: "ask.personal", direction: "ask.direction", supplier_no_due: "ask.supplier_no_due", customer_no_due: "ask.customer_no_due",
-  which_party: "ask.which_party", date: "ask.date", what_for: "ask.what_for", type_party: "ask.type_party",
+  which_party: "ask.which_party", date: "ask.date", item: "ask.item", what_for: "ask.what_for", type_party: "ask.type_party",
 };
 
 /** What an option is called on its button: the shop's own category name, a person's name, or a translated label. */

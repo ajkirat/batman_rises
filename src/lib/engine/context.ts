@@ -7,10 +7,17 @@ import { amountsIn } from "../money";
 import { addDays, type DateStr } from "../dates";
 import type { TenantDb } from "../tenant-db";
 
+/** Items the owner named in words ("I sell tea, I buy milk"), stored on the business as { itemKey: "sale" | "expense" }. */
+export function vocabMemory(v: unknown): Record<string, { kind: "sale" | "expense"; slug: string }> {
+  const out: Record<string, { kind: "sale" | "expense"; slug: string }> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, kind] of Object.entries(v as Record<string, unknown>)) if (kind === "sale" || kind === "expense") out[k] = { kind, slug: "" };
+  return out;
+}
+
 export type BizContext = { cats: CatInfo[]; parties: PartyInfo[]; stats: Awaited<ReturnType<typeof categoryStats>>; prices: Record<string, PriceStat>; nlu: NluContext };
 
 /** Everything the interpreter and validator need to know about one business. Loaded fresh per message; small for the businesses we serve. */
-export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string }): Promise<BizContext> {
+export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string; vocab?: unknown }): Promise<BizContext> {
   const [catRows, parties, stats, items] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), categoryStats(db, o.today), itemKnowledge(db, o.today)]);
   const cats: CatInfo[] = catRows.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases }));
   return {
@@ -19,7 +26,7 @@ export async function loadContext(db: TenantDb, o: { today: DateStr; businessTyp
       today: o.today, businessType: o.businessType,
       parties: parties.map((p) => ({ name: p.name, kind: p.kind, aliases: p.aliases })),
       categories: cats.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases })),
-      memory: items.memory,
+      memory: { ...vocabMemory(o.vocab), ...items.memory },
     },
   };
 }

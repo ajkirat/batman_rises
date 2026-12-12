@@ -3,7 +3,7 @@
 // flower shop that flipped it once is an expense there from the next message on, while every other shop is untouched.
 import { groupOfWords, itemMatchLen } from "../catalog";
 import { fold, normalize } from "../text";
-import { productOf } from "./products";
+import { incomeFor, productOf } from "./products";
 import type { Draft, Interpretation } from "./schema";
 
 export type MemoryHit = { kind: "sale" | "expense"; slug: string };
@@ -80,15 +80,20 @@ export function applyMemory(i: Interpretation, text: string, cats: { slug: strin
   const drafts = i.drafts.map((d): Draft => {
     const key = itemKey(d.description);
     const hit = key ? memory[key] : undefined;
-    if (!hit || d.party || d.amount === null) return d;
+    if (!hit || d.party) return d;
     if (d.type !== null && !["INCOME", "EXPENSE", "PURCHASE"].includes(d.type)) return d;
     if (hit.kind === "sale") {
       if (buying) return d;
-      return { ...d, type: "INCOME", category: bySlug.get(hit.slug) === "INCOME" ? hit.slug : "sales", ambiguity: null, confidence: Math.max(d.confidence, 0.85) };
+      const prod = d.description ? productOf(d.description) : null;
+      const line = bySlug.get(hit.slug) === "INCOME" ? hit.slug : prod ? incomeFor(prod, new Set(bySlug.keys())) : "sales";
+      return { ...d, type: "INCOME", category: line, ambiguity: null, confidence: Math.max(d.confidence, 0.85) };
     }
-    const kind = bySlug.get(hit.slug);
-    if (!kind || kind === "INCOME") return d;
-    return { ...d, type: kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: hit.slug, ambiguity: null, confidence: Math.max(d.confidence, 0.85) };
+    // taught in words ("I buy sugar") there is no category yet: the item's broad group when the shop has it, else a plain expense
+    const group = d.description ? groupOfWords(d.description)?.group : undefined;
+    const slug = hit.slug || (group && bySlug.has(group) ? group : d.category && bySlug.get(d.category) !== "INCOME" ? d.category : null);
+    const kind = slug ? bySlug.get(slug) : undefined;
+    if (slug && (!kind || kind === "INCOME")) return d;
+    return { ...d, type: kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: slug, ambiguity: null, confidence: Math.max(d.confidence, 0.85) };
   });
   return { ...i, drafts };
 }

@@ -287,10 +287,10 @@ export async function itemKnowledge(db: AnyDb, today: DateStr): Promise<ItemKnow
   const since = new Date(asDate(today).getTime() - 180 * 86_400_000);
   const rows = await db.transaction.findMany({
     where: { status: "CONFIRMED", reversesId: null, reversedAt: null, type: { in: ["INCOME", "EXPENSE", "PURCHASE"] }, partyId: null, description: { not: null }, txnDate: { gte: since } },
-    select: { description: true, type: true, amountMinor: true, supersedesId: true, createdAt: true, category: { select: { slug: true } } },
+    select: { description: true, type: true, amountMinor: true, supersedesId: true, confirmation: true, createdAt: true, category: { select: { slug: true } } },
     orderBy: { createdAt: "desc" }, take: 2000,
   });
-  return learnItems(rows.map((r) => ({ description: r.description, type: r.type, amountMinor: r.amountMinor, slug: r.category?.slug ?? null, corrected: !!r.supersedesId, at: r.createdAt.getTime() })));
+  return learnItems(rows.map((r) => ({ description: r.description, type: r.type, amountMinor: r.amountMinor, slug: r.category?.slug ?? null, corrected: !!r.supersedesId || r.confirmation === "USER_CONFIRMED", at: r.createdAt.getTime() })));
 }
 
 /** Was the same thing recorded in the last few minutes, by a different message? */

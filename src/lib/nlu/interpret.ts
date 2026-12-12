@@ -24,10 +24,10 @@ export function isClean(i: Interpretation, text: string): boolean {
   return sameAmounts && i.drafts.every((d) => d.type !== null && d.amount !== null && !d.ambiguity && d.confidence >= 0.8);
 }
 
-/** "ginger 40": a word and an amount and nothing else. This app tracks expenses, so that is an expense, never a question about what it was. */
+/** "ginger 40": a word and an amount and nothing else, and nothing built in or learned about it. */
 const isBareItem = (d: Interpretation["drafts"][number]) => d.type === null && d.amount !== null && (!d.ambiguity || d.ambiguity === "type") && !d.party && !d.category && !!d.description;
 
-/** Give unknown item words the best existing category (model), or a general expense with the word kept as the note. */
+/** Unknown item words: the model decides when it is sure; otherwise the shopkeeper is asked whether they sell it or buy it. */
 async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Interpretation> {
   if (i.intent !== "record") return i;
   const bare = i.drafts.filter(isBareItem);
@@ -38,8 +38,10 @@ async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Int
     drafts: i.drafts.map((d) => {
       if (!isBareItem(d)) return d;
       const pick = picks[d.description!];
-      if (pick?.sale) return { ...d, type: "INCOME", category: pick.slug ?? "sales", ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
-      const slug = pick?.slug ?? null;
+      // not sure what it is: say so and ask the shopkeeper, plainly, instead of guessing a side
+      if (!pick || !pick.sure) return { ...d, type: null, category: null, ambiguity: "item", confidence: Math.max(d.confidence, 0.8) };
+      if (pick.sale) return { ...d, type: "INCOME", category: pick.slug ?? "sales", ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
+      const slug = pick.slug ?? null;
       const kind = slug ? ctx.categories.find((c) => c.slug === slug)?.kind : null;
       return { ...d, type: kind === "STOCK" ? "PURCHASE" : "EXPENSE", category: slug, ambiguity: null, confidence: Math.max(d.confidence, 0.8) };
     }),

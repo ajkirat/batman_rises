@@ -5,7 +5,7 @@ import type { NluContext } from "./schema";
 // It may only choose a slug that already exists; anything else is ignored and the entry becomes a general expense with the word kept as its note.
 const MODELS = ["claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-5", "claude-haiku-4-5"];
 
-export type Pick = { slug: string | null; sale: boolean };
+export type Pick = { slug: string | null; sale: boolean; sure: boolean };
 
 export async function classifyItems(items: string[], ctx: NluContext): Promise<Record<string, Pick>> {
   const key = process.env.ANTHROPIC_API_KEY;
@@ -14,10 +14,10 @@ export async function classifyItems(items: string[], ctx: NluContext): Promise<R
   const known = new Set(ctx.categories.map((c) => c.slug));
   const tool = {
     name: "pick_categories",
-    description: "For each item, say whether the shop SELLS it to customers (sale = true) or buys/spends on it (sale = false), and choose the matching category slug from the right list, or null if none fits.",
+    description: "For each item, say whether the shop SELLS it to customers (sale = true) or buys/spends on it (sale = false), and choose the matching category slug from the right list, or null if none fits. Set sure = false whenever you are not certain what the item is or which side it is on; the shopkeeper will then be asked.",
     input_schema: {
       type: "object",
-      properties: { picks: { type: "array", items: { type: "object", properties: { item: { type: "string" }, sale: { type: "boolean" }, slug: { type: ["string", "null"] } }, required: ["item", "sale", "slug"] } } },
+      properties: { picks: { type: "array", items: { type: "object", properties: { item: { type: "string" }, sale: { type: "boolean" }, slug: { type: ["string", "null"] }, sure: { type: "boolean" } }, required: ["item", "sale", "slug", "sure"] } } },
       required: ["picks"],
     },
   };
@@ -33,15 +33,16 @@ export async function classifyItems(items: string[], ctx: NluContext): Promise<R
         body: JSON.stringify({ model, max_tokens: 600, tools: [tool], tool_choice: { type: "auto" }, messages: [{ role: "user", content: `${prompt}\n\nAnswer only by calling the ${tool.name} tool.` }] }),
       });
       if (!res.ok) { console.error(`classify: ${model} -> ${res.status}`); if (res.status === 404 || res.status === 400) continue; return out; }
-      const j = (await res.json()) as { content?: { type: string; input?: { picks?: { item?: unknown; slug?: unknown; sale?: unknown }[] } }[] };
+      const j = (await res.json()) as { content?: { type: string; input?: { picks?: { item?: unknown; slug?: unknown; sale?: unknown; sure?: unknown }[] } }[] };
       for (const p of j.content?.find((b) => b.type === "tool_use")?.input?.picks ?? []) {
         if (typeof p.item !== "string") continue;
         const sale = p.sale === true;
+        const sure = p.sure !== false;
         const slug = typeof p.slug === "string" && known.has(p.slug) ? p.slug : null;
         const kind = ctx.categories.find((c) => c.slug === slug)?.kind;
         // a sale only ever lands in an income category, an expense only in an expense one
-        if (sale) out[p.item] = { slug: kind === "INCOME" ? slug : null, sale: true };
-        else if (slug && kind !== "INCOME") out[p.item] = { slug, sale: false };
+        if (sale) out[p.item] = { slug: kind === "INCOME" ? slug : null, sale: true, sure };
+        else if (slug && kind !== "INCOME") out[p.item] = { slug, sale: false, sure };
       }
       return out;
     } catch (e) {

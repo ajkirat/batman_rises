@@ -43,7 +43,7 @@ export type Resolved = {
 };
 
 export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
-export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date";
+export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
 export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price";
 
@@ -135,6 +135,18 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
           opt("other", "opt.other_expense", { type: "EXPENSE", ambiguity: null }),
         ],
         params: { party: d.party, amt },
+      });
+    }
+    if (d.ambiguity === "item" && !d.party) {
+      // a word we do not know: ask plainly whether the shop sells it or buys it
+      const incomeCat = d.category && CATEGORY_BY_SLUG.get(d.category)?.kind === "INCOME" ? d.category : null;
+      return ask(d, {
+        kind: "item",
+        options: [
+          opt("sell", "opt.i_sell", { type: "INCOME", category: incomeCat ?? "sales", ambiguity: null, confidence: 0.95 }),
+          opt("buy", "opt.i_buy", { type: "EXPENSE", category: incomeCat ? null : d.category, ambiguity: null, confidence: 0.95 }),
+        ],
+        params: { amt, what: d.description ?? what },
       });
     }
     if (d.ambiguity === "direction") {

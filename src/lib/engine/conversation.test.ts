@@ -205,13 +205,68 @@ describe.skipIf(!up)("LLM interpreter safety (stubbed model)", () => {
 describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
   afterEach(() => { vi.unstubAllGlobals(); delete process.env.ANTHROPIC_API_KEY; });
 
-  it("an item the list does not know is recorded as a general expense, not asked about", async () => {
+  it("an item nobody knows is asked about plainly: do you sell it or buy it? Nothing is saved until answered", async () => {
     const { phone, db } = await newBusiness("tea_shop");
     const r = await send(phone, "newspaper 30");
-    expect(all(r)).toContain("₹30");
+    expect(all(r)).toMatch(/do not know .newspaper/i);
+    expect(r[0].buttons?.map((b) => b.title)).toEqual(["I sell it", "I buy it"]);
+    expect(await db.transaction.count()).toBe(0);
+    const done = await tap(phone, r[0].buttons![1].id);
+    expect(all(done)).toContain("₹30");
     const t = await db.transaction.findFirstOrThrow({ include: { category: true } });
     expect(["EXPENSE", "PURCHASE"]).toContain(t.type);
     expect(t.description?.toLowerCase()).toContain("newspaper");
+    // a one-time tip to narrate everything in one voice note comes along, and it is not repeated
+    expect(all(done)).toMatch(/one-time tip/i);
+    expect(all(done)).toMatch(/voice note/i);
+    // the answer is remembered: the same word is not asked again
+    const again = await send(phone, "newspaper 40");
+    expect(all(again)).not.toMatch(/do not know/i);
+    expect(all(again)).not.toMatch(/one-time tip/i);
+    expect(await db.transaction.count()).toBe(2);
+  });
+
+  it("when the model is not sure either, the shopkeeper is asked instead of it guessing", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    process.env.ANTHROPIC_API_KEY = "test";
+    let n = 0;
+    vi.stubGlobal("fetch", async () => (++n % 2 === 1 ? new Response("x", { status: 500 }) : new Response(JSON.stringify({ content: [{ type: "tool_use", input: { picks: [{ item: "zzorb", sale: false, slug: "groceries", sure: false }] } }] }), { status: 200 })));
+    const r = await send(phone, "zzorb 90");
+    expect(all(r)).toMatch(/do not know/i);
+    expect(await db.transaction.count()).toBe(0);
+  });
+
+  it("'I sell it' records a sale, and the word is a sale next time", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "kulfi 40");
+    await tap(phone, r[0].buttons![0].id);
+    await send(phone, "kulfi 45");
+    const rows = await db.transaction.findMany({ where: { reversesId: null }, orderBy: { seq: "asc" } });
+    expect(rows.map((x) => x.type)).toEqual(["INCOME", "INCOME"]);
+  });
+
+  it("one voice note naming everything sold and bought teaches the shop once", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const r = await send(phone, "falooda 60");
+    await tap(phone, r[0].buttons![0].id); // sold -> the one-time tip is offered
+    const note = await send(phone, "I sell tea, kulfi and jigarthanda. I buy milk, sugar, newspaper and cups", { method: "VOICE" });
+    expect(all(note)).toMatch(/learned 7 items/);
+    expect(all(note)).toMatch(/Jigarthanda/);
+    const a = await send(phone, "jigarthanda 70");
+    const b = await send(phone, "newspaper 30");
+    expect(all(a) + all(b)).not.toMatch(/do not know/i);
+    const rows = await db.transaction.findMany({ where: { reversesId: null }, orderBy: { seq: "asc" } });
+    expect(rows.map((x) => x.type)).toEqual(["INCOME", "INCOME", expect.stringMatching(/EXPENSE|PURCHASE/)]);
+    // someone else's shop is untouched
+    const other = await newBusiness("tea_shop");
+    expect(all(await send(other.phone, "jigarthanda 70"))).toMatch(/do not know/i);
+    void db;
+  });
+
+  it("a message with amounts is never mistaken for the narration", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "sold tea 20 and bought milk 40");
+    expect(await db.transaction.count()).toBe(2);
   });
 
   it("the model may file an unknown item under one of the business's own categories, and only those", async () => {
@@ -230,7 +285,8 @@ describe.skipIf(!up)("unknown items and learning (expenses-first)", () => {
 
   it("correcting the category teaches the app: the same word goes there next time", async () => {
     const { phone, db } = await newBusiness("tea_shop");
-    await send(phone, "newspaper 30");
+    const q = await send(phone, "newspaper 30");
+    await tap(phone, q[0].buttons![1].id);
     const r = await send(phone, "change that to cups");
     await tap(phone, firstButton(r, 0));
     await send(phone, "newspaper 45");
@@ -270,7 +326,8 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
 
   it("Change category: pick from your own list, and the app learns the word", async () => {
     const { phone, db } = await newBusiness("tea_shop");
-    const r = await send(phone, "newspaper 30");
+    const q = await send(phone, "newspaper 30");
+    const r = await tap(phone, q[0].buttons![1].id);
     const list = await tap(phone, btn(r, /Change category/));
     expect(list[0].list!.rows.length).toBeGreaterThan(3);
     const cupsRow = list[0].list!.rows.find((x) => x.id.endsWith(":supplies"))!;

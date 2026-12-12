@@ -26,7 +26,7 @@ export const DraftSchema = z.object({
   notes: nul(z.string().max(200)),
   confidence: z.number().min(0).max(1).default(0.8),
   // What the reader could not settle by itself
-  ambiguity: nul(z.enum(["payee_role", "type", "amount", "direction", "party", "personal"])),
+  ambiguity: nul(z.enum(["payee_role", "type", "amount", "direction", "party", "personal", "item"])),
 });
 export type Draft = z.infer<typeof DraftSchema>;
 
