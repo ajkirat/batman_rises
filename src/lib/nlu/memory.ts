@@ -97,3 +97,31 @@ export function applyMemory(i: Interpretation, text: string, cats: { slug: strin
   });
   return { ...i, drafts };
 }
+
+export type Habit = { partyId?: string; mode?: string; n: number };
+export type HabitRow = { description: string | null; paymentMode: string; partyId: string | null };
+
+/** What a shop usually does with an item: always the same supplier, always paid by UPI. Only said when it is clearly a habit. */
+export function learnHabits(rows: HabitRow[]): Record<string, Habit> {
+  const by = new Map<string, HabitRow[]>();
+  for (const r of rows) {
+    const k = itemKey(r.description);
+    if (k && r.paymentMode !== "CREDIT") by.set(k, [...(by.get(k) ?? []), r]);
+  }
+  const out: Record<string, Habit> = {};
+  for (const [k, rs] of by) {
+    const top = (vals: string[]) => {
+      const c = new Map<string, number>();
+      for (const v of vals) c.set(v, (c.get(v) ?? 0) + 1);
+      const [v, n] = [...c.entries()].sort((a, b) => b[1] - a[1])[0] ?? [null, 0];
+      return { v, n: n as number };
+    };
+    const m = top(rs.map((r) => r.paymentMode));
+    const p = top(rs.filter((r) => r.partyId).map((r) => r.partyId!));
+    const h: Habit = { n: rs.length };
+    if (m.v && m.v !== "CASH" && rs.length >= 4 && m.n / rs.length >= 0.8) h.mode = m.v;
+    if (p.v && p.n >= 3 && p.n / rs.length >= 0.75) h.partyId = p.v;
+    if (h.mode || h.partyId) out[k] = h;
+  }
+  return out;
+}

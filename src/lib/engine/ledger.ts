@@ -8,7 +8,7 @@ import { normalize } from "../text";
 import type { Account, CategoryKind, InputMethod, PartyKind, PaymentMode, Role, TxnMeta, TxnType } from "../domain";
 import type { DateStr } from "../dates";
 import { buildPostings, reversePostings, type PostingLine } from "../postings";
-import { learnItems, type ItemKnowledge } from "../nlu/memory";
+import { learnHabits, learnItems, type Habit, type ItemKnowledge } from "../nlu/memory";
 import type { PartyInfo, Resolved } from "./validate";
 import type { TxnRow } from "./analytics";
 import type { Target } from "../nlu/schema";
@@ -291,6 +291,16 @@ export async function itemKnowledge(db: AnyDb, today: DateStr): Promise<ItemKnow
     orderBy: { createdAt: "desc" }, take: 2000,
   });
   return learnItems(rows.map((r) => ({ description: r.description, type: r.type, amountMinor: r.amountMinor, slug: r.category?.slug ?? null, corrected: !!r.supersedesId || r.confirmation === "USER_CONFIRMED", at: r.createdAt.getTime() })));
+}
+
+/** The usual supplier and way of paying for each item, from the last 90 days. */
+export async function itemHabits(db: AnyDb, today: DateStr): Promise<Record<string, Habit>> {
+  const since = new Date(asDate(today).getTime() - 90 * 86_400_000);
+  const rows = await db.transaction.findMany({
+    where: { status: "CONFIRMED", reversesId: null, reversedAt: null, type: { in: ["EXPENSE", "PURCHASE"] }, description: { not: null }, txnDate: { gte: since } },
+    select: { description: true, paymentMode: true, partyId: true }, orderBy: { createdAt: "desc" }, take: 1500,
+  });
+  return learnHabits(rows);
 }
 
 /** Was the same thing recorded in the last few minutes, by a different message? */

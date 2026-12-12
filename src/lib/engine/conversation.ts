@@ -19,11 +19,12 @@ import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
 import { readFollowUp } from "../nlu/followup";
+import { readCorrection, readQueryFollowUp, readRepeat, stripSameWay } from "../nlu/dialogue";
 import { interpretByRules } from "../nlu/rules";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
-import { blankDraft, type Draft, type Interpretation, type Target } from "../nlu/schema";
+import { blankDraft, type Draft, type Interpretation, type QuerySpec, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
 import { normalize } from "../text";
 import {
@@ -73,7 +74,7 @@ const OWNER_ONLY_TYPES = new Set<TxnType>(["OWNER_WITHDRAWAL", "OWNER_INVESTMENT
 type Item = { draft: Draft; idx: number; skip: string[]; asked?: boolean };
 type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[]; asked?: string[]; /** what they typed, kept while one entry waits for an answer so the next message can be joined to it */ srcText?: string };
 type ClarifyP = Batch & { current: { item: Item; question: Question } };
-type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string } };
+type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string; alt?: Resolved } };
 type Change = NonNullable<Interpretation["edit"]>["change"];
 type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | null; lang: Lang };
 type PhoneP = { phoneFor: string };
@@ -284,7 +285,7 @@ async function runBatch(env: Env, batch: Batch, ready: Ready[] = []): Promise<Ou
     const id = await createPending(env, "CLARIFY", { ...batch, current: { item: { ...item, draft: o.draft }, question: o.question } } satisfies ClarifyP);
     out.push(renderQuestion(o.question, id, env.lang));
   } else {
-    const id = await createPending(env, "CONFIRM_TXNS", { ...batch, current: { item, txn: o.txn, reason: o.reason } } satisfies ConfirmP);
+    const id = await createPending(env, "CONFIRM_TXNS", { ...batch, current: { item, txn: o.txn, reason: o.reason, ...(o.alt ? { alt: o.alt } : {}) } } satisfies ConfirmP);
     const params: Record<string, string | number> = { ...o.params, line: shortLine({ ...o.txn, categoryName: env.ctx.cats.find((c) => c.slug === o.txn.categorySlug)?.name ?? null }, env.lang, env.today) };
     if (typeof params.date === "string") params.date = shortDate(params.date);
     if (o.reason === "unusual") params.cat = categoryLabel(String(o.params.cat), env.ctx.cats.find((c) => c.slug === o.params.cat)?.name ?? "", env.lang);
@@ -384,7 +385,9 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
 async function answerConfirm(env: Env, id: string, p: ConfirmP, a: Answer): Promise<OutMsg[] | null> {
   if (a.kind === "text" || a.kind === "option") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
   if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
-  const { item, txn } = p.current;
+  const { item, txn, alt } = p.current;
+  // "Same as usual?" - no means the plain version, not cancelled
+  if (a.kind === "no" && alt) return runBatch(env, p, [{ txn: alt, idx: item.idx, asked: true }]);
   if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }, ...(await runBatch(env, p))];
   return runBatch(env, p, [{ txn, idx: item.idx, asked: true }]);
 }
@@ -1217,6 +1220,73 @@ async function followUpLast(env: Env, text: string): Promise<OutMsg[] | null> {
   return gateFor(env, last) ? askStepUp(env, { action: "edit", txnId: last.id, next }) : execEdit(env, last.id, next);
 }
 
+const RECENT_MS = 10 * 60_000;
+const REPEATABLE = new Set<TxnType>(["INCOME", "EXPENSE", "PURCHASE", "CREDIT_GIVEN", "CREDIT_RECEIVED"]);
+const lastOwn = async (env: Env): Promise<FoundTxn | null> => {
+  const [last] = await findTargets(env.db, { which: "last", category: null, item: null, party: null, date: null, amount: null, type: null }, env.ctx.parties, 1);
+  return last && last.createdById === env.member.id && env.now.getTime() - last.createdAt.getTime() <= RECENT_MS ? last : null;
+};
+
+/** "no, 350" / "I meant sugar" / "oops": a person fixing what they just said, with no menu and no "edit" word. */
+async function correctLast(env: Env, text: string): Promise<OutMsg[] | null> {
+  if (!can(env.member.role, "edit")) return null;
+  const c = readCorrection(text);
+  if (!c) return null;
+  const last = await lastOwn(env);
+  if (!last) return null;
+  if ("undo" in c) return startUndo(env, null);
+  const change: Change = { amount: "amount" in c ? c.amount : null, category: null, party: null, date: null, description: "item" in c ? c.item : null };
+  if ("item" in c && last.type !== "INCOME") {
+    const g = groupOfWords(c.item)?.group;
+    if (g && g !== last.categorySlug && env.ctx.cats.some((x) => x.slug === g)) change.category = g;
+  }
+  const r = applyChange(env, last, change);
+  if (r === null) return null;
+  if (r === "same") return [{ text: t(env.lang, "edit.same", { amt: formatINR(last.amountMinor) }) }];
+  return gateFor(env, last, r.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: last.id, next: r.next }) : execEdit(env, last.id, r.next);
+}
+
+/** "again", "one more", "milk again": do that entry once more, dated today. */
+async function repeatLast(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
+  if (!can(env.member.role, "record")) return null;
+  const r = readRepeat(text);
+  if (!r) return null;
+  let src: FoundTxn | null = null;
+  if (r.kind === "last") src = await lastOwn(env);
+  else {
+    const rows = await findTargets(env.db, { which: null, category: null, item: r.item, party: null, date: null, amount: null, type: null }, env.ctx.parties, 5);
+    src = rows.find((x) => REPEATABLE.has(x.type)) ?? null;
+  }
+  if (!src || !REPEATABLE.has(src.type)) return null;
+  const draft: Draft = { ...blankDraft(), type: src.type, amount: src.amountMinor / 100, category: src.categorySlug, description: src.description, date: env.today, paymentMode: src.paymentMode, party: src.partyName, confidence: 1 };
+  return runBatch(env, { msgId: inb.messageId, method: inb.method, lang: env.lang, queue: [{ draft, idx: 0, skip: ["duplicate"], asked: true }] });
+}
+
+/** "sugar 100 same": the same person and way of paying as the entry before it. Returns the interpreted entry, or null. */
+async function sameWayEntry(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
+  if (!can(env.member.role, "record")) return null;
+  const rest = stripSameWay(text);
+  if (!rest) return null;
+  const last = await lastOwn(env);
+  if (!last) return null;
+  const i = await interpret(rest, env.ctx.nlu);
+  if (i.intent !== "record" || i.drafts.length !== 1) return null;
+  const d = i.drafts[0];
+  const draft: Draft = { ...d, party: d.party ?? last.partyName, paymentMode: d.paymentMode ?? (last.paymentMode === "CREDIT" ? null : last.paymentMode) };
+  return runBatch(env, { msgId: inb.messageId, method: inb.method, lang: env.lang, queue: [{ draft, idx: 0, skip: [] }], srcText: rest });
+}
+
+/** "and yesterday?", "what about milk?": the question just answered, with one thing changed. */
+async function followUpQuery(env: Env, text: string): Promise<OutMsg[] | null> {
+  const lq = getCoach(env).lastQuery;
+  if (!lq || env.now.getTime() - lq.at > RECENT_MS) return null;
+  const spec = readQueryFollowUp(text, lq.spec as QuerySpec, (q) => interpretByRules(q, env.ctx.nlu).query);
+  if (!spec) return null;
+  if (!can(env.member.role, "query.full") && (spec.period !== "today" || QUERY_NEEDS_FULL.has(spec.metric))) return null;
+  await setCoach(env, { ...getCoach(env), lastQuery: { spec, at: env.now.getTime() } });
+  return [withMenu(await runQuery(spec, { db: env.db, today: env.today, lang: env.lang, categories: env.ctx.cats }), env)];
+}
+
 async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (inb.method === "IMAGE" || inb.method === "DOCUMENT") {
     if (!can(env.member.role, "record")) return [{ text: t(env.lang, "perm.denied") }];
@@ -1227,6 +1297,8 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (!text) return [{ text: t(env.lang, "unknown") }];
   const fu = await followUpLast(env, text);
   if (fu) return fu;
+  const talk = (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));
+  if (talk) return talk;
   if (can(env.member.role, "record") && looksLikeNarration(text) && (getCoach(env).teach === "offered" || (hasCue(text).sell && hasCue(text).buy))) return learnFromNarration(env, text);
   const i = await interpret(text, env.ctx.nlu);
   if (!env.biz.preferredLanguage && i.language && !detectLanguage(text).lang) env.lang = i.language;
@@ -1263,6 +1335,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
     case "query": {
       if (!i.query) return [{ text: t(lang, "q.unclear") }];
       if (!can(role, "query.full") && (i.query.period !== "today" || QUERY_NEEDS_FULL.has(i.query.metric))) return [{ text: t(lang, "perm.denied") }];
+      await setCoach(env, { ...getCoach(env), lastQuery: { spec: i.query, at: env.now.getTime() } });
       return [withMenu(await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
     }
 

@@ -6,7 +6,7 @@ import { addDays, diffDays, type DateStr } from "../dates";
 import { rupeesToMinor } from "../money";
 import { editDistance, fold, normalize } from "../text";
 import type { Draft } from "../nlu/schema";
-import { priceSurprise, type PriceStat } from "../nlu/memory";
+import { itemKey, priceSurprise, type Habit, type PriceStat } from "../nlu/memory";
 import type { MsgKey } from "../lang/messages";
 
 export type PartyInfo = { id: string; name: string; kind: PartyKind; aliases: string[]; receivableMinor: number; payableMinor: number };
@@ -20,6 +20,8 @@ export type ValidationCtx = {
   categoryStats: Record<string, { avgMinor: number; n: number }>;
   /** Typical price per item for this business (median of its own live entries) */
   itemPrices?: Record<string, PriceStat>;
+  /** Usual supplier / way of paying per item */
+  habits?: Record<string, Habit>;
   stepUpThresholdMinor: number;
   /** Rupee amounts that really appear in what the person said. null = not checked (e.g. dashboard entry) */
   grounded: Set<number> | null;
@@ -45,11 +47,11 @@ export type Resolved = {
 export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
 export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
-export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price";
+export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price" | "habit";
 
 export type Outcome =
   | { status: "ready"; txn: Resolved }
-  | { status: "confirm"; txn: Resolved; reason: ConfirmReason; params: Record<string, string | number>; onYes?: Partial<Draft> }
+  | { status: "confirm"; txn: Resolved; reason: ConfirmReason; params: Record<string, string | number>; onYes?: Partial<Draft>; alt?: Resolved }
   | { status: "ask"; draft: Draft; question: Question };
 
 const opt = (id: string, label: MsgKey, patch: Partial<Draft>, skip?: string[]): Option => ({ id, label, patch, skip });
@@ -272,6 +274,16 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   if (st && st.n >= 5 && amountMinor > st.avgMinor * 5 && amountMinor >= 100_000 && !skipped.has("unusual")) return { status: "confirm", txn: resolved, reason: "unusual", params: { amt, cat: categorySlug ?? "" } };
   const usual = d.quantity ? null : priceSurprise(type, description, amountMinor, ctx.itemPrices);
   if (usual !== null && !skipped.has("price")) return { status: "confirm", txn: resolved, reason: "price", params: { amt, usual: fmt(usual), item: description ?? "" } };
+  if ((type === "EXPENSE" || type === "PURCHASE") && !d.party && !d.paymentMode && !skipped.has("habit")) {
+    const h = ctx.habits?.[itemKey(description) ?? ""];
+    const hp = h?.partyId ? ctx.parties.find((p) => p.id === h.partyId) : null;
+    if (h && (hp || h.mode)) {
+      const mode = (h.mode as PaymentMode | undefined) ?? paymentMode;
+      const withHabit: Resolved = { ...resolved, paymentMode: mode, ...(hp ? { partyId: hp.id, partyName: hp.name, partyKind: hp.kind } : {}) };
+      const usual = [hp?.name, h.mode ? h.mode.toLowerCase() : null].filter(Boolean).join(", ");
+      return { status: "confirm", txn: withHabit, reason: "habit", params: { usual }, alt: resolved };
+    }
+  }
   if ((amountMinor >= 10_000_000 || (type === "OWNER_WITHDRAWAL" && amountMinor >= ctx.stepUpThresholdMinor)) && !skipped.has("big")) return { status: "confirm", txn: resolved, reason: "big", params: {} };
   if (ctx.isDuplicate?.(resolved) && !skipped.has("duplicate")) return { status: "confirm", txn: resolved, reason: "duplicate", params: {} };
 

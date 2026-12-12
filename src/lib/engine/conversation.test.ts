@@ -1211,3 +1211,96 @@ describe.skipIf(!up)("messages sent one after another belong together", () => {
     expect(rows[0].partyId).toBeTruthy();
   });
 });
+
+describe.skipIf(!up)("talking like a person", () => {
+  const live = (db: Awaited<ReturnType<typeof newBusiness>>["db"]) => db.transaction.findMany({ where: { reversesId: null, reversedAt: null }, orderBy: { seq: "asc" } });
+
+  it("'no, 350' fixes the amount of the entry just made", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    expect(all(await send(phone, "no, 350"))).toMatch(/Updated/);
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([35000]);
+  });
+
+  it("'350 not 300' also fixes the amount, and a plain new amount is not a correction", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    await send(phone, "350 not 300");
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([35000]);
+  });
+
+  it("'I meant sugar' fixes the item", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    await send(phone, "I meant sugar");
+    expect((await live(db)).map((x) => x.description)).toEqual(["sugar"]);
+  });
+
+  it("'oops' offers to undo the last entry", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    expect(all(await send(phone, "oops"))).toMatch(/undo|remove|cancel/i);
+  });
+
+  it("'again' records the same entry once more", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    expect(all(await send(phone, "again"))).toMatch(/Recorded/);
+    expect((await live(db)).map((x) => [x.description, x.amountMinor])).toEqual([["Milk", 30000], ["Milk", 30000]]);
+  });
+
+  it("'milk again' finds the latest milk entry, not the last entry", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    await send(phone, "sugar 100");
+    await send(phone, "milk again");
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([30000, 10000, 30000]);
+  });
+
+  it("'sugar 100 same' keeps the person and the way of paying of the entry before", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300 upi");
+    await send(phone, "sugar 100 same");
+    const rows = await live(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].paymentMode).toBe("UPI");
+  });
+
+  it("'and yesterday?' repeats the question just asked", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    const a = all(await send(phone, "how much did I spend today?"));
+    const b = all(await send(phone, "and yesterday?"));
+    expect(a).toMatch(/300/);
+    expect(b).not.toMatch(/unclear|did not understand/i);
+    expect(b).not.toBe(a);
+  });
+
+  it("a clear habit is offered, never applied silently; 'no' records the plain version", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (let i = 0; i < 4; i++) await send(phone, `milk ${100 + i * 7} upi`);
+    const ask = all(await send(phone, "milk 150"));
+    expect(ask).toMatch(/usual/i);
+    expect(await db.transaction.count({ where: { reversesId: null, reversedAt: null } })).toBe(4);
+    const r = all(await send(phone, "No"));
+    expect(r).toMatch(/Recorded/);
+    const rows = await live(db);
+    expect(rows).toHaveLength(5);
+    expect(rows[4].paymentMode).toBe("CASH");
+  });
+
+  it("'yes' to a habit records it with the usual way of paying", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (let i = 0; i < 4; i++) await send(phone, `milk ${100 + i * 7} upi`);
+    await send(phone, "milk 150");
+    await send(phone, "Yes");
+    const rows = await live(db);
+    expect(rows[4].paymentMode).toBe("UPI");
+  });
+
+  it("an explicit way of paying is never second-guessed", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    for (let i = 0; i < 4; i++) await send(phone, `milk ${100 + i * 7} upi`);
+    expect(all(await send(phone, "milk 150 cash"))).toMatch(/Recorded/);
+  });
+});

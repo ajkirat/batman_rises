@@ -14,7 +14,7 @@ const MODES: [RegExp, NonNullable<FollowUp["mode"]>][] = [
   [/\b(bank|neft|imps|transfer|cheque)\b/, "BANK"],
 ];
 const DATES: [RegExp, number][] = [[/\b(day before yesterday|parso)\b/, -2], [/\b(yesterday|kal)\b/, -1], [/\b(today|aaj)\b/, 0]];
-const FILLER = /\b(paid|pay|payment|by|via|through|thru|on|in|with|using|it|was|were|that|this|the|a|an|from|to|se|ko|ke|mode|done|i|me|my|also|actually|sorry|only|and|bought|taken)\b/g;
+const FILLER = /\b(paid|pay|payment|by|via|through|thru|on|in|with|using|it|was|were|that|this|the|a|an|from|to|se|ko|ke|mode|done|i|me|my|also|actually|sorry|only|and|bought|taken|no|nope|nahi|nahin|meant|oops)\b/g;
 
 export function readFollowUp(text: string, today: DateStr): FollowUp | null {
   if (/\d/.test(text)) return null;

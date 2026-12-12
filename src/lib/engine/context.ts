@@ -1,6 +1,6 @@
 import "server-only";
-import { dateStr, categoryStats, itemKnowledge, loadParties } from "./ledger";
-import type { PriceStat } from "../nlu/memory";
+import { dateStr, categoryStats, itemHabits, itemKnowledge, loadParties } from "./ledger";
+import type { Habit, PriceStat } from "../nlu/memory";
 import type { CatInfo, PartyInfo, Resolved, ValidationCtx } from "./validate";
 import type { NluContext } from "../nlu/schema";
 import { amountsIn } from "../money";
@@ -14,14 +14,14 @@ export function vocabMemory(v: unknown): Record<string, { kind: "sale" | "expens
   return out;
 }
 
-export type BizContext = { cats: CatInfo[]; parties: PartyInfo[]; stats: Awaited<ReturnType<typeof categoryStats>>; prices: Record<string, PriceStat>; nlu: NluContext };
+export type BizContext = { cats: CatInfo[]; parties: PartyInfo[]; stats: Awaited<ReturnType<typeof categoryStats>>; prices: Record<string, PriceStat>; habits: Record<string, Habit>; nlu: NluContext };
 
 /** Everything the interpreter and validator need to know about one business. Loaded fresh per message; small for the businesses we serve. */
 export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string; vocab?: unknown }): Promise<BizContext> {
-  const [catRows, parties, stats, items] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), categoryStats(db, o.today), itemKnowledge(db, o.today)]);
+  const [catRows, parties, stats, items, habits] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), categoryStats(db, o.today), itemKnowledge(db, o.today), itemHabits(db, o.today)]);
   const cats: CatInfo[] = catRows.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases }));
   return {
-    cats, parties, stats, prices: items.prices,
+    cats, parties, stats, prices: items.prices, habits,
     nlu: {
       today: o.today, businessType: o.businessType,
       parties: parties.map((p) => ({ name: p.name, kind: p.kind, aliases: p.aliases })),
@@ -44,7 +44,7 @@ export async function recentTxns(db: TenantDb, minutes = 10): Promise<Recent[]> 
 
 export function validationCtx(c: BizContext, o: { today: DateStr; stepUpThresholdMinor: number; text: string | null; recent: Recent[]; sourceMessageId: string | null }): ValidationCtx {
   return {
-    today: o.today, parties: c.parties, categories: c.cats, categoryStats: c.stats, itemPrices: c.prices, stepUpThresholdMinor: o.stepUpThresholdMinor,
+    today: o.today, parties: c.parties, categories: c.cats, categoryStats: c.stats, itemPrices: c.prices, habits: c.habits, stepUpThresholdMinor: o.stepUpThresholdMinor,
     grounded: o.text === null ? null : amountsIn(o.text),
     isDuplicate: (r: Resolved) =>
       o.recent.some((x) => x.type === r.type && x.amountMinor === r.amountMinor && x.date === r.date && x.categorySlug === r.categorySlug && x.partyId === r.partyId && (!o.sourceMessageId || x.sourceMessageId !== o.sourceMessageId)),

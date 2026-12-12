@@ -24,6 +24,7 @@ export type Coach = {
   helpOffers?: number;
   helpOfferedOn?: DateStr;
   tour?: "undo" | "done"; // "undo" = waiting for them to tap Undo on the sample
+  lastQuery?: { spec: Record<string, unknown>; at: number }; // the question just answered, so "and yesterday?" can follow it
   teach?: "offered" | "done"; // the one-time "tell me everything you sell and buy in one voice note" tip
 };
 

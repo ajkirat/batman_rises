@@ -55,3 +55,18 @@ describe("applying memory", () => {
     expect(applyMemory(rec("ginger"), "ginger 30", cats, mem).drafts[0].type).toBe("EXPENSE");
   });
 });
+
+describe("learnHabits", () => {
+  const row = (partyId: string | null, paymentMode: string) => ({ description: "milk", partyId, paymentMode });
+  it("needs a clear majority and enough entries", async () => {
+    const { learnHabits } = await import("./memory");
+    expect(learnHabits([row(null, "UPI"), row(null, "UPI"), row(null, "UPI")])).toEqual({});
+    const h = Object.values(learnHabits([row("p1", "UPI"), row("p1", "UPI"), row("p1", "UPI"), row(null, "UPI")]));
+    expect(h[0]).toMatchObject({ mode: "UPI", partyId: "p1" });
+    expect(Object.keys(learnHabits([row(null, "UPI"), row(null, "UPI"), row(null, "CASH"), row(null, "CASH")]))).toHaveLength(0);
+  });
+  it("ignores credit entries", async () => {
+    const { learnHabits } = await import("./memory");
+    expect(learnHabits([row("p1", "CREDIT"), row("p1", "CREDIT"), row("p1", "CREDIT")])).toEqual({});
+  });
+});
