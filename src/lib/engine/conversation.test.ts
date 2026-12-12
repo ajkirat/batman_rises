@@ -1320,4 +1320,13 @@ describe.skipIf(!up)("talking like a person", () => {
     await send(phone, "No");
     expect((await live(db)).map((x) => x.amountMinor)).toEqual([3000]);
   });
+
+  it("when the shop's usual price matches, '90 units' needs no question", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [28, 30, 32]) await send(phone, `veg puff ${a}`);
+    await send(phone, "veg puff 30");
+    const r = all(await send(phone, "90 units"));
+    expect(r).not.toMatch(/each/i);
+    expect((await live(db)).map((x) => x.amountMinor)).toContain(288000);
+  });
 });

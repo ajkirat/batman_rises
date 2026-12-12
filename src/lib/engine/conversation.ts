@@ -22,7 +22,7 @@ import { readFollowUp } from "../nlu/followup";
 import { readCorrection, readQuantityOnly, readQueryFollowUp, readRepeat, stripSameWay } from "../nlu/dialogue";
 import { interpretByRules } from "../nlu/rules";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
-import { applyMemory, itemKey } from "../nlu/memory";
+import { applyMemory, itemKey, priceKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
 import { blankDraft, type Draft, type Interpretation, type QuerySpec, type Target } from "../nlu/schema";
 import { shortDate } from "../dates";
@@ -1257,6 +1257,10 @@ async function quantityForLast(env: Env, text: string): Promise<OutMsg[] | null>
   const base = toResolved(last);
   const total: Resolved = { ...base, meta: { ...base.meta, quantity: q.quantity, unit: q.unit } };
   const each: Resolved = { ...total, amountMinor: Math.round(last.amountMinor * q.quantity) };
+  // When the shop's own history says this item costs about that much each, the meaning is clear: no question
+  const key = itemKey(last.description);
+  const st = key ? env.ctx.prices[priceKey(last.type, key)] : undefined;
+  if (st && st.n >= 3 && last.amountMinor >= st.medianMinor * 0.5 && last.amountMinor <= st.medianMinor * 2 && !gateFor(env, last, each.amountMinor)) return execEdit(env, last.id, each);
   const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: [last.id], change: null, lang: env.lang, txnId: last.id, next: each, altNext: total, confirm: true, learn: null });
   const what = `${q.quantity} ${q.unit}`;
   return [{ text: t(env.lang, "qty.each", { what, each: formatINR(last.amountMinor), total: formatINR(each.amountMinor), item: last.description ?? "" }), buttons: yesNoButtons(id, env.lang) }];
