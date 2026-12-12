@@ -136,6 +136,8 @@ A word and an amount is settled before anything is asked. Things a shop **sells*
 
 **Bill photos know sale from expense** (`documents.ts` `billDirection`). A photographed bill is added up as evidence: the reader's view, the bill showing the shop's own name (sale) or a known supplier (expense), what the shop has taught about each line item, and words in the caption ("sold", "bought"). The answer is always shown with a button to flip it (Yes / It was a sale or spending / No). Voice notes are transcribed and then follow exactly the same sale-or-expense logic as typed messages.
 
+**Ask for a summary, get the receipt.** "summary", "summary this week", "aaj ka summary" reply with the same receipt-style picture (for any period, not just the evening ones), then the text. Questions about one item, category or person ("milk summary") stay text. The web dashboard shows the text only.
+
 ## Language rules (same as Neravu)
 
 The regional text follows Neravu's `docs/LOCALISATION.md`: everyday code-mixed language, not a textbook translation. Everyday English business words stay as everyday words **written in the regional script** (Payment → पेमेंट / ಪೇಮೆಂಟ್ / పేమెంట్ / പേയ്മെന്റ്; Rent → रेंट / ರೆಂಟ್ / రెంట్ / റെന്റ്; Staff → स्टाफ़ / ಸ್ಟಾಫ್ / స్టాఫ్ / സ്റ്റാഫ്; PIN, UPI and WhatsApp likewise), never formal words (भुगतान, किराया, ಪಾವತಿ, ಬಾಡಿಗೆ, చెల్లింపు, అద్దె...). Friendly "you" form, one word used the same way everywhere. Commands a person must type (`undo`, `cash 4500`, `cancel`) stay in Latin letters. Malayalam, which Neravu does not have, follows the same style. `messages.test.ts` fails if a formal word or Latin-script PIN/UPI/WhatsApp comes back. Still needed: a native speaker for each language to read the screens once.

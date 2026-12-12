@@ -1386,4 +1386,20 @@ describe.skipIf(!up)("talking like a person", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].type).toBe("INCOME");
   });
+
+  it("asking for a summary sends the receipt picture first, then the text", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "veg puff 300");
+    await send(phone, "tea 120");
+    const r = await send(phone, "summary today");
+    expect(r[0].image?.mime).toBe("image/jpeg");
+    expect(r.slice(1).map((m) => m.text).join(" ")).toMatch(/₹420/);
+  });
+
+  it("a question that is not a summary gets no picture", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    const r = await send(phone, "how much did I spend today?");
+    expect(r.some((m) => m.image)).toBe(false);
+  });
 });

@@ -1,6 +1,6 @@
 import "server-only";
 import { categoryLabel } from "../catalog";
-import { resolvePeriod, shortDate, type DateStr } from "../dates";
+import { resolvePeriod, shortDate, type DateStr, type Period } from "../dates";
 import { formatINR } from "../money";
 import { bestSeller, spendByCategory, summarize } from "./analytics";
 import { loadParties, loadRows } from "./ledger";
@@ -27,22 +27,29 @@ export type CardData = {
 // The receipt image is drawn with a Latin font only, so anything in another script is left off it (the text message beside it carries everything).
 const latin = (s: string | null | undefined) => !!s && /^[\x20-\x7E₹•·–—…]+$/.test(s);
 
-/** Everything the receipt-style summary image shows, already formatted. Null when nothing was recorded in the period. */
+/** Everything the receipt-style summary image shows for a standard period, already formatted. Null when nothing was recorded in it. */
 export async function summaryCard(db: TenantDb, kind: CardKind, today: DateStr, bizName: string): Promise<CardData | null> {
   const p = resolvePeriod(kind === "DAILY" ? "today" : kind === "WEEKLY" ? "last_7_days" : "last_month", today);
+  return cardForPeriod(db, p, today, bizName, kind);
+}
+
+/** The same card for any period somebody asks about ("summary this week"). A single day shows its best seller; longer periods show the range. */
+export async function cardForPeriod(db: TenantDb, p: Period, today: DateStr, bizName: string, kind?: CardKind): Promise<CardData | null> {
   const rows = await loadRows(db, { from: p.from, to: p.to });
   if (!rows.length) return null;
+  const single = p.from === p.to;
+  kind ??= single ? "DAILY" : p.to.slice(0, 7) === p.from.slice(0, 7) && p.from.endsWith("-01") ? "MONTHLY" : "WEEKLY";
   const s = summarize(rows);
   const [parties, due] = await Promise.all([loadParties(db), udhaarBook(db, today)]);
   const owed = parties.reduce((x, q) => x + Math.max(0, q.receivableMinor), 0);
   const topay = parties.reduce((x, q) => x + Math.max(0, q.payableMinor), 0);
-  const best = kind === "DAILY" ? bestSeller(rows) : null;
+  const best = single ? bestSeller(rows) : null;
   return {
     kind,
     bizName: latin(bizName) ? bizName : "",
-    title: kind === "DAILY" ? "DAILY SUMMARY" : kind === "WEEKLY" ? "WEEKLY SUMMARY" : "MONTHLY SUMMARY",
-    dateLabel: kind === "DAILY" ? `${shortDate(today)} ${today.slice(0, 4)}` : kind === "WEEKLY" ? `${shortDate(p.from)} - ${shortDate(p.to)}` : `${shortDate(p.from).split(" ")[1]} ${p.from.slice(0, 4)}`,
-    billNo: `NP-${today.replace(/-/g, "")}-${kind[0]}`,
+    title: single ? "DAILY SUMMARY" : kind === "MONTHLY" ? "MONTHLY SUMMARY" : "SUMMARY",
+    dateLabel: single ? `${shortDate(p.from)} ${p.from.slice(0, 4)}` : kind === "MONTHLY" ? `${shortDate(p.from).split(" ")[1]} ${p.from.slice(0, 4)}` : `${shortDate(p.from)} - ${shortDate(p.to)}`,
+    billNo: `NP-${p.to.replace(/-/g, "")}-${kind[0]}`,
     sales: formatINR(s.sales),
     spent: formatINR(s.totalSpend),
     net: formatINR(Math.abs(s.net)),

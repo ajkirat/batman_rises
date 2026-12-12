@@ -20,5 +20,6 @@ export async function runEngine(p: { text?: string | null; buttonId?: string | n
   const m = await rawDb.member.findUnique({ where: { id: s.memberId }, select: { phoneEnc: true } });
   const from = decrypt(m?.phoneEnc);
   if (!from) return [{ text: "Something went wrong. Please sign in again." }];
-  return handleMessage({ from, messageId: `web-${randomUUID()}`, method: "TEXT", text, buttonId });
+  // pictures are for WhatsApp; the web shows the same numbers as text (and a Buffer would not cross to the browser)
+  return (await handleMessage({ from, messageId: `web-${randomUUID()}`, method: "TEXT", text, buttonId })).filter((m) => !m.image);
 }

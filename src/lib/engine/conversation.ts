@@ -25,7 +25,8 @@ import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey, priceKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
 import { blankDraft, type Draft, type Interpretation, type QuerySpec, type Target } from "../nlu/schema";
-import { shortDate } from "../dates";
+import { resolvePeriod, shortDate, type Period } from "../dates";
+import { cardForPeriod } from "./summary-card";
 import { normalize } from "../text";
 import {
   addCustomCategory, addMember, ensureCategory, balances, getLiveTxn, loadParties, createBusiness, findTargets, loadRows, LedgerError, recordTransaction, replaceTransaction, reverseTransaction, audit,
@@ -1316,6 +1317,20 @@ function markNumber(env: Env, text: string, d: Draft) {
   d.ambiguity = "number";
 }
 
+/** The receipt-style picture for an asked-for summary. Null on any trouble: the text answer always goes out. */
+async function receiptPicture(env: Env, q: QuerySpec): Promise<OutMsg | null> {
+  try {
+    const p: Period = q.from && q.to ? { from: q.from, to: q.to, label: "custom", key: "custom" } as Period : resolvePeriod(q.period ?? "today", env.today);
+    const card = await cardForPeriod(env.db, p, env.today, env.biz.name);
+    if (!card) return null;
+    const { renderSummaryJpeg } = await import("../summary-image");
+    return { text: `${card.title} · ${card.dateLabel}`, image: { bytes: await renderSummaryJpeg(card), mime: "image/jpeg" } };
+  } catch (e) {
+    console.error("receipt picture failed:", (e as Error).message);
+    return null;
+  }
+}
+
 /** "again", "one more", "milk again": do that entry once more, dated today. */
 async function repeatLast(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
   if (!can(env.member.role, "record")) return null;
@@ -1354,7 +1369,9 @@ async function followUpQuery(env: Env, text: string): Promise<OutMsg[] | null> {
   if (!spec) return null;
   if (!can(env.member.role, "query.full") && (spec.period !== "today" || QUERY_NEEDS_FULL.has(spec.metric))) return null;
   await setCoach(env, { ...getCoach(env), lastQuery: { spec, at: env.now.getTime() } });
-  return [withMenu(await runQuery(spec, { db: env.db, today: env.today, lang: env.lang, categories: env.ctx.cats }), env)];
+  const answer = withMenu(await runQuery(spec, { db: env.db, today: env.today, lang: env.lang, categories: env.ctx.cats }), env);
+  const pic = spec.metric === "summary" && !spec.category && !spec.item && !spec.party ? await receiptPicture(env, spec) : null;
+  return pic ? [pic, answer] : [answer];
 }
 
 async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
@@ -1407,7 +1424,10 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
       if (!i.query) return [{ text: t(lang, "q.unclear") }];
       if (!can(role, "query.full") && (i.query.period !== "today" || QUERY_NEEDS_FULL.has(i.query.metric))) return [{ text: t(lang, "perm.denied") }];
       await setCoach(env, { ...getCoach(env), lastQuery: { spec: i.query, at: env.now.getTime() } });
-      return [withMenu(await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
+      const answer = withMenu(await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env);
+      // asking for a summary gets the receipt-style picture too, when it can be drawn
+      const pic = i.query.metric === "summary" && !i.query.category && !i.query.item && !i.query.party ? await receiptPicture(env, i.query) : null;
+      return pic ? [pic, answer] : [answer];
     }
 
     case "edit": return i.edit ? startEdit(env, i.edit.target, i.edit.change) : [{ text: t(lang, "edit.notfound") }];
