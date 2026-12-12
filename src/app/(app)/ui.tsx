@@ -78,8 +78,8 @@ export function DayChart({ points }: { points: DayPoint[] }) {
   return (
     <figure>
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="Daily sales and spending">
-        <line x1={pad} x2={W} y1={H - pad} y2={H - pad} stroke="#b8aa84" />
-        <text x={0} y={12} fontSize="11" fill="#6b6657">{inr(max)}</text>
+        <line x1={pad} x2={W} y1={H - pad} y2={H - pad} stroke="#d6c276" />
+        <text x={0} y={12} fontSize="11" fill="#686284">{inr(max)}</text>
         {points.map((p, i) => {
           const x = pad + i * slot + slot / 2;
           return (
@@ -87,7 +87,7 @@ export function DayChart({ points }: { points: DayPoint[] }) {
               <title>{`${p.date}: sales ${inr(p.sales)}, spend ${inr(p.spend)}`}</title>
               <rect x={x - bw - 1} y={y(p.sales)} width={bw} height={H - pad - y(p.sales)} fill="#2d6a3e" />
               <rect x={x + 1} y={y(p.spend)} width={bw} height={H - pad - y(p.spend)} fill="#b3261e" />
-              {(points.length <= 14 || i % Math.ceil(points.length / 10) === 0) && <text x={x} y={H - 8} fontSize="10" textAnchor="middle" fill="#6b6657">{p.date.slice(8)}</text>}
+              {(points.length <= 14 || i % Math.ceil(points.length / 10) === 0) && <text x={x} y={H - 8} fontSize="10" textAnchor="middle" fill="#686284">{p.date.slice(8)}</text>}
             </g>
           );
         })}

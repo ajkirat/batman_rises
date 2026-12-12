@@ -1,18 +1,19 @@
 @import "tailwindcss";
 
-/* Paper ledger: a khata book in the phone. Faint ruled lines, red margin, pen-blue ink, kraft cover. */
+/* Paper ledger: a khata book in the phone. Faint haldi paper, faint indigo ruled lines, red margin, indigo ink and cover. */
 :root {
-  --paper: #f4ebd2;
-  --card: #fbf6e6;
-  --line: rgba(70, 100, 160, 0.075);
-  --rule: #d9cca6;
-  --ink: #1d3a8a;
-  --ink-dark: #0f1f4d;
+  --paper: #fdf4cf;
+  --card: #fffbe8;
+  --line: rgba(67, 56, 202, 0.07);
+  --rule: #ead98f;
+  --ink: #3730a3;
+  --ink-dark: #1e1b4b;
   --red: #b3261e;
   --green: #2d6a3e;
-  --kraft: #7a4f26;
-  --text: #2b2a33;
-  --muted: #6b6657;
+  --kraft: #312e81;
+  --haldi: #e3a008;
+  --text: #25233f;
+  --muted: #686284;
 }
 html { -webkit-text-size-adjust: 100%; }
 body {
@@ -28,8 +29,8 @@ body {
 /* the red margin line down the page */
 .margin-line::before { content: ""; position: fixed; left: max(10px, calc(50% - 24rem + 6px)); top: 0; bottom: 0; width: 2px; background: rgba(179, 38, 30, 0.22); pointer-events: none; }
 
-.cover { background: var(--kraft); color: #f6e7c8; border-bottom: 3px double rgba(246, 231, 200, 0.5); }
-.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; box-shadow: 0 1px 0 rgba(122, 79, 38, 0.15); }
+.cover { background: var(--kraft); color: #fdeba8; border-bottom: 3px double rgba(227, 160, 8, 0.6); }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; box-shadow: 0 1px 0 rgba(55, 48, 163, 0.12); }
 .row-rule { border-bottom: 1px dashed var(--rule); }
 .row-rule:last-child { border-bottom: 0; }
 
@@ -44,11 +45,11 @@ body {
 .stamp { display: inline-block; border: 2px solid currentColor; border-radius: 5px; padding: 0 6px; font: 800 10px/16px system-ui; letter-spacing: 1px; transform: rotate(-4deg); text-transform: uppercase; }
 
 .tabs { background: var(--kraft); padding-bottom: env(safe-area-inset-bottom); }
-.tabs a { flex: 1; text-align: center; padding: 11px 0 10px; font: 600 12px system-ui; color: rgba(246, 231, 200, 0.7); border-radius: 0 0 8px 8px; min-height: 48px; }
-.tabs a.act { background: var(--paper); color: var(--kraft); font-weight: 800; margin-top: -5px; padding-top: 16px; }
-.fab { position: fixed; right: 14px; bottom: calc(68px + env(safe-area-inset-bottom)); background: var(--red); color: #fff; font: 800 15px system-ui; padding: 13px 18px; border-radius: 99px; box-shadow: 0 3px 0 #6e1712, 0 6px 14px rgba(0, 0, 0, 0.3); z-index: 20; }
+.tabs a { flex: 1; text-align: center; padding: 11px 0 10px; font: 600 12px system-ui; color: rgba(253, 235, 168, 0.75); border-radius: 0 0 8px 8px; min-height: 48px; }
+.tabs a.act { background: var(--paper); color: var(--ink); font-weight: 800; margin-top: -5px; padding-top: 16px; }
+.fab { position: fixed; right: 14px; bottom: calc(68px + env(safe-area-inset-bottom)); background: var(--haldi); color: var(--ink-dark); font: 800 15px system-ui; padding: 13px 18px; border-radius: 99px; box-shadow: 0 3px 0 #9a6b00, 0 6px 14px rgba(30, 27, 75, 0.3); z-index: 20; }
 
-input, select, textarea { background: #fffdf5; border: 1.5px solid #cdbf98; border-radius: 8px; padding: 10px 12px; font-size: 16px; color: var(--text); max-width: 100%; }
+input, select, textarea { background: #fffef2; border: 1.5px solid #dcc86f; border-radius: 8px; padding: 10px 12px; font-size: 16px; color: var(--text); max-width: 100%; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
 .hatch { background: repeating-linear-gradient(45deg, var(--ink) 0 3px, transparent 3px 6px); }
 
