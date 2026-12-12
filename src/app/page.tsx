@@ -1,10 +1,12 @@
 import Link from "next/link";
+import { Lockup } from "./logo";
 
 export default function Home() {
   return (
     <main className="mx-auto max-w-2xl px-6 py-16">
-      <h1 className="text-4xl font-bold text-[var(--ink)]">Namma Paisa</h1>
-      <p className="mt-3 text-lg text-[var(--muted)]">Your shop&apos;s accounts, on WhatsApp. Say it in Hindi, English, Kannada, Telugu or Malayalam. Type it or send a voice note.</p>
+      <h1 className="sr-only">Namma Paisa</h1>
+      <Lockup size={72} />
+      <p className="mt-6 text-lg text-[var(--muted)]">Your shop&apos;s accounts, on WhatsApp. Say it in Hindi, English, Kannada, Telugu or Malayalam. Type it or send a voice note.</p>
       <div className="mt-8 rounded-xl border bg-white p-5 text-sm leading-6 shadow-sm">
         <p className="font-semibold">You:</p>
         <p>Anna, ivattu 2500 sales aaythu, 600 milk, 200 sugar, 150 petrol kharchu.</p>

@@ -1,6 +1,7 @@
 import { requireSession } from "@/lib/session";
 import { EngineProvider } from "./engine-ui";
 import { TabBar } from "./tabs";
+import { Logo } from "../logo";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const s = await requireSession();
@@ -9,7 +10,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <div className="margin-line">
         <header className="cover no-print">
           <div className="mx-auto flex max-w-2xl items-end justify-between gap-3 px-4 py-3">
-            <div className="min-w-0"><p className="text-[11px] opacity-80">Namma Paisa</p><p className="serif truncate text-lg font-bold">{s.businessName}</p></div>
+            <div className="flex min-w-0 items-center gap-2.5"><Logo size={38} tone="haldi" /><div className="min-w-0"><p className="text-[11px] font-semibold opacity-90">Namma Paisa</p><p className="truncate text-lg font-bold">{s.businessName}</p></div></div>
             <p className="shrink-0 text-xs opacity-85">{s.name}</p>
           </div>
         </header>

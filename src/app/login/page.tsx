@@ -1,4 +1,5 @@
 import { requestCode, submitCode } from "./actions";
+import { Lockup } from "../logo";
 
 export default async function Login({ searchParams }: { searchParams: Promise<{ step?: string; phone?: string; error?: string }> }) {
   const sp = await searchParams;
@@ -6,7 +7,8 @@ export default async function Login({ searchParams }: { searchParams: Promise<{ 
   const btn = "mt-4 w-full rounded-lg bg-[var(--ink)] px-4 py-2 font-semibold text-white ";
   return (
     <main className="mx-auto max-w-sm px-6 py-16">
-      <h1 className="text-2xl font-bold text-[var(--ink)]">Sign in</h1>
+      <Lockup size={64} />
+      <h1 className="mt-8 text-2xl font-bold text-[var(--ink)]">Sign in</h1>
       {sp.step === "code" ? (
         <form action={submitCode} className="mt-6">
           <p className="text-sm text-[var(--muted)]">If this number is registered, we sent a 6-digit code on WhatsApp.</p>
