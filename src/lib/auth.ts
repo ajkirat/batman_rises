@@ -7,6 +7,7 @@ import { rawDb } from "./db";
 
 export const LINK_MINUTES = 10;
 export const OTP_MINUTES = 10;
+export const OTP_RESEND_SECONDS = 60;
 const OTP_ATTEMPTS = 5;
 
 /** Fixed-window counter in the database, so limits hold across serverless instances. Returns true when the action is allowed. */
@@ -45,6 +46,9 @@ export async function activeMember(id: string) {
 export async function issueOtp(phone: string, now = new Date()): Promise<{ memberId: string; code: string } | null> {
   const m = await rawDb.member.findUnique({ where: { phoneHash: phoneHash(phone) } });
   if (!m || !m.active) return null;
+  // A double tap, a retry or a second tab must not send a second code: the one sent a moment ago is still good.
+  const recent = await rawDb.loginCode.findFirst({ where: { memberId: m.id, kind: "OTP", usedAt: null, createdAt: { gt: new Date(now.getTime() - OTP_RESEND_SECONDS * 1000) } } });
+  if (recent) return null;
   const code = randomDigits(6);
   await rawDb.loginCode.updateMany({ where: { memberId: m.id, kind: "OTP", usedAt: null }, data: { usedAt: now } });
   await rawDb.loginCode.create({ data: { memberId: m.id, kind: "OTP", codeHash: hashToken(`${m.id}:${code}`), expiresAt: new Date(now.getTime() + OTP_MINUTES * 60_000) } });

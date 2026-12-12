@@ -28,6 +28,20 @@ describe.skipIf(!up)("dashboard sign-in", () => {
     expect(await verifyOtp(phone, o2.code)).toBeNull(); // locked even with the right code
   });
 
+  it("back-to-back requests send one code; a new one is allowed after a minute", async () => {
+    const { phone } = await newBusiness();
+    const now = new Date();
+    const first = await issueOtp(phone, now);
+    expect(first).not.toBeNull();
+    expect(await issueOtp(phone, new Date(now.getTime() + 5_000))).toBeNull();
+    expect((await verifyOtp(phone, first!.code, new Date(now.getTime() + 6_000)))).not.toBeNull();
+    // used codes do not block; an unused one blocks only for the first minute
+    const again = await issueOtp(phone, new Date(now.getTime() + 10_000));
+    expect(again).not.toBeNull();
+    expect(await issueOtp(phone, new Date(now.getTime() + 20_000))).toBeNull();
+    expect(await issueOtp(phone, new Date(now.getTime() + 80_000))).not.toBeNull();
+  });
+
   it("unknown numbers get no code", async () => {
     expect(await issueOtp("9000000000")).toBeNull();
   });
