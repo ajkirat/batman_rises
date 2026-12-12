@@ -1,7 +1,8 @@
 import { requireSession } from "@/lib/session";
 import { rowsFor, viewFor } from "@/lib/dashboard";
 import { summarize } from "@/lib/engine/analytics";
-import { Card, NOT_PROFIT, PeriodPicker, inr } from "../../ui";
+import Link from "next/link";
+import { Card, NOT_PROFIT, PeriodPicker, entriesHref as eh, inr } from "../../ui";
 
 export default async function Reports({ searchParams }: { searchParams: Promise<{ p?: string; from?: string; to?: string }> }) {
   const s = await requireSession();
@@ -16,11 +17,11 @@ export default async function Reports({ searchParams }: { searchParams: Promise<
       <PeriodPicker view={view} path="/dashboard/reports" />
       <Card title={`${view.period.from} to ${view.period.to}`} note={NOT_PROFIT}>
         <table className="w-full max-w-md text-sm"><tbody>
-          <tr><td className="py-1">Sales</td><td className="text-right tabular-nums">{inr(sum.sales)}</td></tr>
-          <tr><td className="py-1">Purchases (stock)</td><td className="text-right tabular-nums">{inr(sum.purchases)}</td></tr>
-          <tr><td className="py-1">Running costs</td><td className="text-right tabular-nums">{inr(sum.opex)}</td></tr>
-          <tr><td className="py-1">Salaries</td><td className="text-right tabular-nums">{inr(sum.salary)}</td></tr>
-          <tr className="border-t font-semibold"><td className="py-1">Total spending</td><td className="text-right tabular-nums">{inr(sum.totalSpend)}</td></tr>
+          <tr><td className="py-1"><Link href={eh(view, { t: "sales" })} className="font-semibold text-[var(--ink)] underline">Sales</Link></td><td className="text-right tabular-nums">{inr(sum.sales)}</td></tr>
+          <tr><td className="py-1"><Link href={eh(view, { t: "spend" })} className="font-semibold text-[var(--ink)] underline">Purchases (stock)</Link></td><td className="text-right tabular-nums">{inr(sum.purchases)}</td></tr>
+          <tr><td className="py-1"><Link href={eh(view, { t: "spend" })} className="font-semibold text-[var(--ink)] underline">Running costs</Link></td><td className="text-right tabular-nums">{inr(sum.opex)}</td></tr>
+          <tr><td className="py-1"><Link href={eh(view, { t: "spend", cat: "salary" })} className="font-semibold text-[var(--ink)] underline">Salaries</Link></td><td className="text-right tabular-nums">{inr(sum.salary)}</td></tr>
+          <tr className="border-t font-semibold"><td className="py-1"><Link href={eh(view, { t: "spend" })} className="text-[var(--ink)] underline">Total spending</Link></td><td className="text-right tabular-nums">{inr(sum.totalSpend)}</td></tr>
           <tr className="font-semibold"><td className="py-1">Net difference (estimate)</td><td className="text-right tabular-nums">{inr(sum.net)}</td></tr>
         </tbody></table>
         <div className="no-print mt-5 flex flex-wrap gap-3">

@@ -51,6 +51,10 @@ body {
 
 input, select, textarea { background: #fffef2; border: 1.5px solid #dcc86f; border-radius: 8px; padding: 10px 12px; font-size: 16px; color: var(--text); max-width: 100%; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
+.tap { transition: transform 0.1s, background-color 0.15s; }
+.tap:active { transform: scale(0.98); background-color: rgba(55, 48, 163, 0.06); }
+.tap-svg { cursor: pointer; }
+.tap-svg:hover rect:not([fill="transparent"]) { opacity: 0.8; }
 .hatch { background: repeating-linear-gradient(45deg, var(--ink) 0 3px, transparent 3px 6px); }
 
 /* Page turn: a new section is laid over the old one from the bottom-right corner, like turning a leaf of the khata. */

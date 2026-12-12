@@ -8,20 +8,40 @@ import { Act } from "../../engine-ui";
 import { PeriodPicker, Stamp, inr } from "../../ui";
 
 const FILTERS: [string, string][] = [["all", "All"], ["spend", "Spending"], ["sales", "Sales"]];
+const MODES: Record<string, string> = { CASH: "Cash", UPI: "UPI", CARD: "Card", BANK: "Bank", CREDIT: "On credit", digital: "UPI / digital" };
 
-export default async function Entries({ searchParams }: { searchParams: Promise<{ p?: string; from?: string; to?: string; t?: string }> }) {
+export default async function Entries({ searchParams }: { searchParams: Promise<{ p?: string; from?: string; to?: string; t?: string; cat?: string; party?: string; mode?: string }> }) {
   const s = await requireSession();
   const sp = await searchParams;
   const view = await viewFor(s, { ...sp, p: sp.p ?? "today" });
-  const t = FILTERS.some(([k]) => k === sp.t) ? sp.t! : "all";
+  const t = FILTERS.some(([k]) => k === sp.t) || sp.t === "owner" ? sp.t! : "all";
   const all = (await rowsFor(s, view.period)).sort((a, b) => b.seq - a.seq);
-  const rows = all.filter((r) => { const c = contribution(r); return t === "spend" ? c.purchases + c.opex + c.salary + c.wastage > 0 : t === "sales" ? c.sales > 0 : true; });
+  // taps on the dashboard's tiles and bars land here with the thing they were showing: a category, a person, a payment mode
+  const catOf = (r: (typeof all)[number]) => (r.type === "EMPLOYEE_SALARY" ? "salary" : r.categorySlug ?? (contribution(r).sales > 0 ? "sales" : "other"));
+  const modeOk = (r: (typeof all)[number], m: string) => (m === "digital" ? r.paymentMode !== "CASH" && r.paymentMode !== "CREDIT" : m === "CREDIT" ? r.paymentMode === "CREDIT" || r.type === "CREDIT_GIVEN" : r.paymentMode === m && r.type !== "CREDIT_GIVEN");
+  const rows = all.filter((r) => {
+    const c = contribution(r);
+    if (t === "spend" ? c.purchases + c.opex + c.salary + c.wastage <= 0 : t === "sales" ? c.sales <= 0 : t === "owner" ? r.type !== "OWNER_WITHDRAWAL" : false) return false;
+    if (sp.cat && catOf(r) !== sp.cat) return false;
+    if (sp.party && r.partyId !== sp.party) return false;
+    if (sp.mode && !modeOk(r, sp.mode)) return false;
+    return true;
+  });
+  const first = rows[0];
+  const chips: string[] = [];
+  if (t === "owner") chips.push("Owner took out");
+  if (sp.cat) chips.push(sp.cat === "salary" ? "Salary" : all.find((r) => catOf(r) === sp.cat)?.categoryName ?? sp.cat);
+  if (sp.party) chips.push(all.find((r) => r.partyId === sp.party)?.partyName ?? "Person");
+  if (sp.mode) chips.push(MODES[sp.mode] ?? sp.mode);
+  void first;
   const canFix = can(s.role, "edit") || can(s.role, "reverse.own");
-  const extra = t === "all" ? "" : `&t=${t}`;
+  const extra = `${t === "all" ? "" : `&t=${t}`}${sp.cat ? `&cat=${encodeURIComponent(sp.cat)}` : ""}${sp.party ? `&party=${sp.party}` : ""}${sp.mode ? `&mode=${sp.mode}` : ""}`;
+  const clearHref = `/dashboard/entries?${view.period.key === "custom" ? `from=${view.period.from}&to=${view.period.to}` : `p=${view.period.key}`}`;
   return (
     <>
       <h1 className="serif text-2xl font-bold text-[var(--ink)]">Din ki bahi</h1>
       <p className="mb-3 text-sm text-[var(--muted)]">{view.period.from} to {view.period.to} · {rows.length} entries</p>
+      {chips.length > 0 && <p className="mb-3 flex flex-wrap items-center gap-2 text-sm">Showing: {chips.map((c) => <span key={c} className="chip on">{c}</span>)}<Link href={clearHref} className="font-bold text-[var(--ink)] underline">Show all ✕</Link></p>}
       <div className="mb-3 flex gap-2">{FILTERS.map(([k, l]) => <Link key={k} href={`/dashboard/entries?p=${view.period.key === "custom" ? "this_month" : view.period.key}&t=${k}`} className={`chip ${t === k ? "on" : ""}`}>{l}</Link>)}</div>
       <PeriodPicker view={view} path="/dashboard/entries" extra={extra} />
       {rows.length === 0 ? (
