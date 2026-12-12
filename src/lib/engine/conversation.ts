@@ -18,6 +18,8 @@ import { t, type MsgKey } from "../lang/messages";
 import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
+import { readFollowUp } from "../nlu/followup";
+import { interpretByRules } from "../nlu/rules";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
@@ -69,7 +71,7 @@ const OWNER_ONLY_TYPES = new Set<TxnType>(["OWNER_WITHDRAWAL", "OWNER_INVESTMENT
 // Pending-action payloads (stored as JSON; a person's answer may come minutes later, or from a different webhook worker)
 
 type Item = { draft: Draft; idx: number; skip: string[]; asked?: boolean };
-type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[]; asked?: string[] };
+type Batch = { msgId: string | null; method: Inbound["method"]; lang: Lang; queue: Item[]; asked?: string[]; /** what they typed, kept while one entry waits for an answer so the next message can be joined to it */ srcText?: string };
 type ClarifyP = Batch & { current: { item: Item; question: Question } };
 type ConfirmP = Batch & { current: { item: Item; txn: Resolved; reason: string } };
 type Change = NonNullable<Interpretation["edit"]>["change"];
@@ -138,6 +140,11 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     if (inb.buttonId && /^[am]:/.test(inb.buttonId)) out = await handleAction(env, inb.buttonId);
     else if (pending) out = await answerPending(env, pending, inb);
     else if (inb.buttonId) out = [{ text: t(lang, "stale") }];
+    if (out === null && pending?.kind === "CLARIFY" && text) {
+      // not an answer to the question above, but maybe the next piece of the same entry ("250", then "tea powder")
+      const joined = await joinWithQuestion(env, pending, text);
+      if (joined) { env.text = joined; out = await handleNew(env, { ...inb, text: joined }); }
+    }
     if (out === null) out = await handleNew(env, inb);
 
     if (!(inb.buttonId && /^a:rec/.test(inb.buttonId))) out.push(...(await dueRecurringPrompts(env)));
@@ -354,7 +361,12 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
     if (question.kind === "amount") {
       const amt = findAmounts(a.text)[0];
       if (!amt) return null;
-      patch = { amount: amt.rupees };
+      // "2 kg" says how much was bought, not what it cost: keep it and ask the price again
+      const qty = a.text.match(/^\s*(\d+(?:\.\d+)?)\s*(kg|kgs|kilo|kilos|g|gm|gms|gram|grams|l|ltr|litre|litres|liter|liters|ml|dozen|pcs|pc|piece|pieces|packet|packets|bag|bags|box|boxes)\s*$/i);
+      if (qty) patch = { quantity: Number(qty[1]), unit: qty[2].toLowerCase() };
+      // a whole new entry ("milk 40") while this one waits for its price is a new entry, not the price
+      else if (/\p{L}/u.test(a.text.replace(amt.text, "")) && isCompleteEntry(env, a.text)) return null;
+      else patch = { amount: amt.rupees };
     } else if (question.kind === "party") {
       const name = a.text.replace(/\s+/g, " ").trim();
       if (!name || name.length > 40 || /\d/.test(name) || name.split(" ").length > 4) return null;
@@ -1162,6 +1174,49 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
 
 // A fresh message
 
+/**
+ * One entry, sent in pieces. While a question about an entry is open, a short message that is not a complete entry by itself is the next piece
+ * of it: "250" then "tea powder", "bought sugar" then "2 kg" then "100". The pieces are read together as one message. A complete entry
+ * ("milk 300") is never joined: it is a new thing, whatever was open.
+ */
+/** Is this message a whole entry by itself (an item or person, a kind of record and an amount), as opposed to one piece of one? */
+function isCompleteEntry(env: Env, text: string): boolean {
+  const alone = interpretByRules(text, env.ctx.nlu);
+  return alone.intent === "record" && alone.drafts.length > 0 && alone.drafts.every((d) => d.amount !== null && d.type !== null && !!(d.description || d.category || d.party));
+}
+
+async function joinWithQuestion(env: Env, p: { id: string; payload: unknown; createdAt: Date }, text: string): Promise<string | null> {
+  const src = (p.payload as { srcText?: string } | null)?.srcText;
+  if (!src || env.now.getTime() - p.createdAt.getTime() > 5 * 60_000 || normalize(text).split(" ").length > 6) return null;
+  const alone = interpretByRules(text, env.ctx.nlu);
+  const piece = (alone.intent === "record" && alone.drafts.length > 0) || !!interpretFragment(text, env.ctx);
+  if (isCompleteEntry(env, text)) { await claim(env, p.id); return null; } // a new entry: the unfinished one is dropped
+  if (!piece) return null;
+  if (!(await claim(env, p.id))) return null;
+  return `${src} ${text}`;
+}
+
+/** A short message that only adds a detail ("upi", "from ramesh", "yesterday") belongs to the entry they just made. */
+async function followUpLast(env: Env, text: string): Promise<OutMsg[] | null> {
+  if (!can(env.member.role, "edit")) return null;
+  const fu = readFollowUp(text, env.today);
+  if (!fu) return null;
+  const [last] = await findTargets(env.db, { which: "last", category: null, item: null, party: null, date: null, amount: null, type: null }, env.ctx.parties, 1);
+  if (!last || last.createdById !== env.member.id || env.now.getTime() - last.createdAt.getTime() > 10 * 60_000) return null;
+  let party: { id: string; name: string } | null = null;
+  if (fu.partyText) {
+    const fp = findParty(fu.partyText, env.ctx.parties);
+    if (!fp.party) return null; // not someone in the book: not a follow-up, read it as a new message
+    party = fp.party;
+  }
+  const next: Resolved = { ...toResolved(last) };
+  if (fu.mode) next.paymentMode = fu.mode;
+  if (fu.date && fu.date <= env.today) next.date = fu.date;
+  if (party) { next.partyId = party.id; next.partyName = party.name; }
+  if (next.paymentMode === last.paymentMode && next.date === last.date && next.partyId === last.partyId) return [{ text: t(env.lang, "edit.same", { amt: formatINR(last.amountMinor) }) }];
+  return gateFor(env, last) ? askStepUp(env, { action: "edit", txnId: last.id, next }) : execEdit(env, last.id, next);
+}
+
 async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (inb.method === "IMAGE" || inb.method === "DOCUMENT") {
     if (!can(env.member.role, "record")) return [{ text: t(env.lang, "perm.denied") }];
@@ -1170,6 +1225,8 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   }
   const text = env.text;
   if (!text) return [{ text: t(env.lang, "unknown") }];
+  const fu = await followUpLast(env, text);
+  if (fu) return fu;
   if (can(env.member.role, "record") && looksLikeNarration(text) && (getCoach(env).teach === "offered" || (hasCue(text).sell && hasCue(text).buy))) return learnFromNarration(env, text);
   const i = await interpret(text, env.ctx.nlu);
   if (!env.biz.preferredLanguage && i.language && !detectLanguage(text).lang) env.lang = i.language;
@@ -1191,7 +1248,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
           : known && known.type ? known
           : prod ? { ...blankDraft(), type: "INCOME" as const, category: incomeFor(prod, new Set(env.ctx.cats.map((c) => c.slug))), description: prod.name, confidence: 0.85 }
           : { ...blankDraft(), type: null, ambiguity: "item" as const, description: frag.word, confidence: 0.8 };
-        return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }] });
+        return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue: [{ draft, idx: 0, skip: [] }], srcText: text });
       }
       return [withMenu({ text: t(lang, "unknown") }, env)];
     }
@@ -1200,7 +1257,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
       if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
       if (!i.drafts.length) return [{ text: t(lang, "unknown") }];
       const queue: Item[] = i.drafts.map((draft, idx) => ({ draft, idx, skip: [] }));
-      return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue });
+      return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue, ...(queue.length === 1 ? { srcText: text } : {}) });
     }
 
     case "query": {

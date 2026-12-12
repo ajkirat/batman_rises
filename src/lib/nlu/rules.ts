@@ -188,7 +188,13 @@ function parseClause(clause: string, ctx: NluContext, idx: Map<string, CatRef>, 
   else if (has("salary")) {
     type = "EMPLOYEE_SALARY";
     d.partyKind = d.partyKind ?? "EMPLOYEE";
-    if (!d.party) conf = 0.7;
+    if (!d.party) {
+      // "salary ramu 12000": the one leftover word that is not a cue, an item or a joining word is the person
+      const NOT_NAME = new Set(["to", "ko", "ka", "ke", "ki", "ne", "for", "of", "the", "paid", "pay", "gave", "give", "diya", "diye", "salary", "advance"]);
+      const left = raw.filter((w, i) => /^\p{L}/u.test(w) && w.length >= 3 && !cueAny(folded[i]) && !ITEM_WORDS.has(folded[i]) && !NOT_NAME.has(folded[i]));
+      if (left.length === 1) { d.party = left[0].charAt(0).toUpperCase() + left[0].slice(1); d.partyKind = "EMPLOYEE"; }
+      else conf = 0.7;
+    }
   } else if (has("advance")) {
     type = "EMPLOYEE_ADVANCE";
     if (party?.kind === "EMPLOYEE") d.partyKind = "EMPLOYEE";

@@ -1147,3 +1147,67 @@ describe.skipIf(!up)("product names are not mistaken for their first word", () =
     expect(t.description).toBe("Veg puff");
   });
 });
+
+describe.skipIf(!up)("messages sent one after another belong together", () => {
+  const live = (db: Awaited<ReturnType<typeof newBusiness>>["db"]) => db.transaction.findMany({ where: { reversesId: null, reversedAt: null }, orderBy: { seq: "asc" } });
+
+  it("amount first, item after: '250' then 'tea powder' is one entry", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "250");
+    const r = await send(phone, "tea powder");
+    expect(all(r)).toMatch(/Recorded/);
+    const rows = await live(db);
+    expect(rows.map((x) => [x.description, x.amountMinor])).toEqual([["Tea powder", 25000]]);
+  });
+
+  it("item first, quantity, then price: 'bought sugar', '2 kg', '100'", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "bought sugar");
+    const q = await send(phone, "2 kg");
+    expect(all(q)).toMatch(/how much/i);
+    await send(phone, "100");
+    const rows = await live(db);
+    expect(rows.map((x) => [x.description, x.amountMinor])).toEqual([["Sugar", 10000]]);
+  });
+
+  it("a complete new entry is never glued to a half-finished one", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "tea powder");
+    await send(phone, "milk 40");
+    expect((await live(db)).map((x) => [x.description, x.amountMinor])).toEqual([["Milk", 4000]]);
+    // and the abandoned question does not swallow a later amount
+    const later = await send(phone, "100");
+    expect(all(later)).toMatch(/what was this/i);
+  });
+
+  it("details sent after an entry change that entry: 'milk 300', then 'upi', then 'yesterday'", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    expect(all(await send(phone, "upi"))).toMatch(/Updated/);
+    expect(all(await send(phone, "yesterday"))).toMatch(/Updated/);
+    const rows = await live(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].paymentMode).toBe("UPI");
+    expect(rows[0].txnDate.toISOString().slice(0, 10)).not.toBe(new Date().toISOString().slice(0, 10));
+  });
+
+  it("'from ramesh' after an entry attaches the person in the book, and an unknown word is not guessed", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "ramesh ko 500 udhaar diya");
+    await send(phone, "milk 300");
+    expect(all(await send(phone, "from ramesh"))).toMatch(/Updated/);
+    expect((await live(db)).find((x) => x.type === "PURCHASE")?.partyId).toBeTruthy();
+    expect(all(await send(phone, "from nobody"))).not.toMatch(/Updated/);
+  });
+
+  it("the salary of a person said in pieces: 'salary', 'ramu', '12000'", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "salary");
+    await send(phone, "ramu");
+    await send(phone, "12000");
+    const rows = await live(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].type).toBe("EMPLOYEE_SALARY");
+    expect(rows[0].partyId).toBeTruthy();
+  });
+});

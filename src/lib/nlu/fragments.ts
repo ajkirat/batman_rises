@@ -36,7 +36,11 @@ export function interpretFragment(text: string, ctx: { parties: { id?: string; n
       case "bought": return { kind: "draft", draft: { ...base, type: "PURCHASE" } };
       case "credit": return { kind: "draft", draft: { ...base, type: null, ambiguity: "direction" } };
       case "borrowed": return { kind: "draft", draft: { ...base, type: "LOAN_RECEIVED" } };
-      case "salary": return { kind: "draft", draft: { ...base, type: "EMPLOYEE_SALARY", partyKind: "EMPLOYEE" } };
+      case "salary": {
+        // "salary ramu": the other word is who it is for
+        const rest = words.filter((w, i) => !set.has(folded[i]) && !["to", "ko", "for", "of"].includes(w.toLowerCase()) && w.length >= 3);
+        return { kind: "draft", draft: { ...base, type: "EMPLOYEE_SALARY", partyKind: "EMPLOYEE", ...(rest.length === 1 ? { party: rest[0].charAt(0).toUpperCase() + rest[0].slice(1) } : {}) } };
+      }
       case "withdrew": return { kind: "draft", draft: { ...base, type: "OWNER_WITHDRAWAL", ambiguity: "type" } };
     }
   }
