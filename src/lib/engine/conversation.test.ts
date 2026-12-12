@@ -1132,3 +1132,18 @@ describe.skipIf(!up)("selling bakery things teaches the app it is a bakery", () 
     expect((await rawDb.business.findFirstOrThrow({ where: { id: (await db.member.findFirstOrThrow()).businessId } })).type).toBe("other");
   });
 });
+
+describe.skipIf(!up)("product names are not mistaken for their first word", () => {
+  it("'veg puff' alone asks the amount for Veg puff, and the model path keeps the name too", async () => {
+    const { phone, db } = await newBusiness("other");
+    const r = await send(phone, "veg puff");
+    expect(all(r)).toMatch(/Veg puff/);
+    expect(all(r)).not.toMatch(/Vegetables/);
+    process.env.ANTHROPIC_API_KEY = "test";
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ content: [{ type: "tool_use", input: { intent: "record", language: "en", confidence: 0.9, drafts: [{ type: "INCOME", amount: 30, description: "veg puff", category: "sales", confidence: 0.9 }] } }] }), { status: 200 }));
+    await send(phone, "30 for veg puffs today");
+    vi.unstubAllGlobals(); delete process.env.ANTHROPIC_API_KEY;
+    const t = await db.transaction.findFirstOrThrow({ where: { reversesId: null } });
+    expect(t.description).toBe("Veg puff");
+  });
+});

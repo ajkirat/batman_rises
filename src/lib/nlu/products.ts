@@ -72,7 +72,8 @@ export function applyProducts(i: Interpretation, text: string, cats: { slug: str
   let changed = false;
   const drafts = i.drafts.map((d): Draft => {
     if (d.party || (d.type !== null && d.type !== "EXPENSE" && d.type !== "PURCHASE" && d.type !== "INCOME")) return d;
-    const prod = d.description ? productOf(d.description) : i.drafts.length === 1 ? productOf(text.replace(/[\d,.₹]+/g, " ")) : null;
+    const whole = i.drafts.length === 1 ? productOf(text.replace(/[\d,.₹]+/g, " ")) : null;
+    const prod = whole ?? (d.description ? productOf(d.description) : null);
     if (!prod) return d;
     changed = true;
     return { ...d, type: "INCOME", category: incomeFor(prod, have), description: prod.name, ambiguity: null, confidence: Math.max(d.confidence, 0.85) };

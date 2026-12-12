@@ -4,7 +4,7 @@ import { interpretWithLlm, llmEnabled } from "./llm";
 import { interpretByRules } from "./rules";
 import { classifyItems } from "./classify";
 import { groupOfWords } from "../catalog";
-import { applyProducts } from "./products";
+import { applyProducts, productOf } from "./products";
 import { applyMemory } from "./memory";
 import { type Interpretation, type NluContext } from "./schema";
 
@@ -51,7 +51,8 @@ async function defaultToExpense(i: Interpretation, ctx: NluContext): Promise<Int
 /** Keep item and category apart: a known item word is named in English and gets its broad group when the model left it blank. */
 function canonicalize(i: Interpretation): Interpretation {
   const drafts = i.drafts.map((d) => {
-    const hit = d.description ? groupOfWords(d.description) : null;
+    // "veg puff" is a puff, not vegetables: things the shop sells keep their own name
+    const hit = d.description && !productOf(d.description) ? groupOfWords(d.description) : null;
     if (!hit) return d;
     return { ...d, description: hit.item.names.en, category: d.category ?? hit.group };
   });

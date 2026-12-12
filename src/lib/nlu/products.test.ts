@@ -20,3 +20,15 @@ describe("things a shop sells", () => {
     expect(productOf("ginger")).toBeNull();
   });
 });
+
+describe("a product name is never read as its first word", () => {
+  it("'veg puff' with or without an amount is a puff sale, not Vegetables", async () => {
+    const { interpret } = await import("./interpret");
+    const { seedCategories } = await import("../catalog");
+    const cats = seedCategories("other").map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: [] }));
+    for (const text of ["veg puff", "veg puff 30"]) {
+      const r = await interpret(text, { today: "2026-12-12", businessType: "other", parties: [], categories: cats });
+      expect(r.drafts[0]).toMatchObject({ type: "INCOME", description: "Veg puff" });
+    }
+  });
+});
