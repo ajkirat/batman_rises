@@ -13,7 +13,7 @@ import { OVERDUE_DAYS, udhaarBook } from "./udhaar";
 import { findCategory, findParty, type CatInfo, type Question, type Resolved } from "./validate";
 import type { TenantDb } from "../tenant-db";
 
-export type OutMsg = { text: string; buttons?: { id: string; title: string }[]; list?: { button: string; rows: { id: string; title: string; description?: string }[] } };
+export type OutMsg = { image?: { bytes: Buffer; mime: string }; text: string; buttons?: { id: string; title: string }[]; list?: { button: string; rows: { id: string; title: string; description?: string }[] } };
 
 const trunc = (s: string, n: number) => (Array.from(s).length > n ? Array.from(s).slice(0, n - 1).join("") + "…" : s);
 export const money = formatINR;

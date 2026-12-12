@@ -88,7 +88,26 @@ async function post(path: string, body: object, signal = AbortSignal.timeout(15_
 
 export async function sendMessages(to: string, msgs: OutMsg[], phoneNumberId?: string | null): Promise<void> {
   if (!whatsappConfigured()) { console.warn("WhatsApp not configured; reply not sent"); return; }
-  for (const m of toApiMessages(to, msgs)) await post(`${phoneId(phoneNumberId)}/messages`, m); // in order: a question must arrive after the summary above it
+  for (const m of msgs) {
+    if (m.image) {
+      // a picture goes up first, then is sent by id with the text as its caption; if the upload fails the text still goes out
+      const id = await uploadImage(m.image.bytes, m.image.mime, phoneNumberId).catch((e) => { console.error("image upload failed:", (e as Error).message); return null; });
+      if (id) { await post(`${phoneId(phoneNumberId)}/messages`, { messaging_product: "whatsapp", recipient_type: "individual", to, type: "image", image: { id, caption: m.text.slice(0, 1024) } }); continue; }
+    }
+    for (const x of toApiMessages(to, [m])) await post(`${phoneId(phoneNumberId)}/messages`, x); // in order: a question must arrive after the summary above it
+  }
+}
+
+async function uploadImage(bytes: Buffer, mime: string, phoneNumberId?: string | null): Promise<string> {
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("type", mime);
+  form.append("file", new Blob([new Uint8Array(bytes)], { type: mime }), mime === "image/jpeg" ? "summary.jpg" : "image");
+  const res = await fetch(`${GRAPH()}/${phoneId(phoneNumberId)}/media`, { method: "POST", headers: { authorization: `Bearer ${token()}` }, body: form, signal: AbortSignal.timeout(20_000) });
+  if (!res.ok) throw new Error(`WhatsApp media upload ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const { id } = (await res.json()) as { id?: string };
+  if (!id) throw new Error("WhatsApp media upload returned no id");
+  return id;
 }
 
 /** Blue ticks, plus the typing indicator so the shopkeeper knows we are working on it. Failure is harmless. */

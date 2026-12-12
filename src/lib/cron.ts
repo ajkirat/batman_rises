@@ -5,6 +5,7 @@ import { addDays, todayIn, startOfWeek } from "./dates";
 import { decrypt } from "./crypto";
 import { rawDb } from "./db";
 import { buildSummary } from "./engine/respond";
+import { summaryCard } from "./engine/summary-card";
 import { isDue, OVERDUE_DAYS, udhaarBook } from "./engine/udhaar";
 import { formatINR } from "./money";
 import { t } from "./lang/messages";
@@ -24,10 +25,25 @@ type Kind = "DAILY" | "WEEKLY" | "MONTHLY" | "UDHAAR";
 const isoWeek = (d: string) => { const t = new Date(`${startOfWeek(d)}T00:00:00Z`); t.setUTCDate(t.getUTCDate() + 3); const y = t.getUTCFullYear(); const j = new Date(Date.UTC(y, 0, 4)); return `${y}-W${String(1 + Math.round((t.getTime() - j.getTime()) / 604_800_000 + ((j.getUTCDay() + 6) % 7 - 3) / 7)).padStart(2, "0")}`; };
 export const periodKey = (kind: Kind, today: string) => (kind === "DAILY" ? today : kind === "WEEKLY" || kind === "UDHAAR" ? isoWeek(today) : addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7));
 
+/** The summary as text, with the receipt-style picture in front when it can be drawn. A failed picture never stops the text. */
+async function summaryMessage(db: ReturnType<typeof forBusiness>, kind: "DAILY" | "WEEKLY" | "MONTHLY", today: string, lang: Lang, bizName: string): Promise<OutMsg[]> {
+  const text = await buildSummary(db, kind, today, lang);
+  try {
+    const card = await summaryCard(db, kind, today, bizName);
+    if (!card) return [{ text }];
+    const { renderSummaryJpeg } = await import("./summary-image");
+    // the picture carries the head line only; the full text follows as its own message so nothing is cut at 1,024 characters
+    return [{ text: text.split("\n")[0], image: { bytes: await renderSummaryJpeg(card), mime: "image/jpeg" } }, { text }];
+  } catch (e) {
+    console.error("summary image failed:", (e as Error).message);
+    return [{ text }];
+  }
+}
+
 /** Send each business's summary to its owner(s), at most once per period no matter how often the job fires or retries. */
 export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[]) => Promise<void>, now = new Date()): Promise<{ sent: number; skipped: number }> {
   let sent = 0, skipped = 0;
-  const businesses = await rawDb.business.findMany({ select: { id: true, timezone: true, preferredLanguage: true, members: { where: { role: "OWNER", active: true }, select: { phoneEnc: true, lastLanguage: true } } } });
+  const businesses = await rawDb.business.findMany({ select: { id: true, name: true, timezone: true, preferredLanguage: true, members: { where: { role: "OWNER", active: true }, select: { phoneEnc: true, lastLanguage: true } } } });
   for (const b of businesses) {
     const today = todayIn(b.timezone, now);
     const key = periodKey(kind, today);
@@ -47,10 +63,10 @@ export async function sendSummaries(kind: Kind, send: (to: string, msgs: OutMsg[
       const phone = decrypt(o.phoneEnc);
       if (!phone) continue;
       const lang = ((b.preferredLanguage ?? o.lastLanguage) as Lang | null) ?? "en";
-      const msg: OutMsg = kind === "UDHAAR"
-        ? { text: t(lang, "ud.nudge", { n: due.length, days: OVERDUE_DAYS, names: due.slice(0, 5).map((d) => `${d.name} ${formatINR(d.balanceMinor)}`).join(", ") }), buttons: [{ id: "a:remindall", title: t(lang, "btn.remind_all") }] }
-        : { text: await buildSummary(db, kind, today, lang) };
-      try { await send(phone, [msg]); sent++; }
+      const msgs: OutMsg[] = kind === "UDHAAR"
+        ? [{ text: t(lang, "ud.nudge", { n: due.length, days: OVERDUE_DAYS, names: due.slice(0, 5).map((d) => `${d.name} ${formatINR(d.balanceMinor)}`).join(", ") }), buttons: [{ id: "a:remindall", title: t(lang, "btn.remind_all") }] }]
+        : await summaryMessage(db, kind, today, lang, b.name);
+      try { await send(phone, msgs); sent++; }
       catch (e) { console.error("summary send failed:", (e as Error).message); await rawDb.scheduledSend.deleteMany({ where: { businessId: b.id, kind, periodKey: key } }); }
     }
   }

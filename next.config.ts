@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 
 const config: NextConfig = {
   poweredByHeader: false,
+  // the summary picture reads its fonts from disk at run time, so they must be shipped with the cron functions
+  outputFileTracingIncludes: { "/api/cron/*": ["./src/assets/fonts/**"] },
   serverExternalPackages: ["@prisma/client", "pg", "xlsx", "sharp"],
   async headers() {
     return [{

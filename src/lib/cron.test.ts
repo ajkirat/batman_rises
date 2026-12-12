@@ -31,8 +31,10 @@ describe.skipIf(!up)("cron (real Postgres)", () => {
     await sendSummaries("DAILY", send);
     const mine = sent.filter((s) => s.to === a.phone);
     expect(mine).toHaveLength(1);
-    expect(mine[0].m[0].text).toContain("₹2,000");
-    expect(mine[0].m[0].text.toLowerCase()).toContain("not profit");
+    const [pic, full] = mine[0].m;
+    expect(pic.image?.mime).toBe("image/jpeg"); // the receipt-style picture first, then the full text
+    expect(full.text).toContain("₹2,000");
+    expect(full.text.toLowerCase()).toContain("not profit");
     await sendSummaries("DAILY", send);
     expect(sent.filter((s) => s.to === a.phone)).toHaveLength(1);
   });
