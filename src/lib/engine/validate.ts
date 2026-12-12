@@ -45,7 +45,7 @@ export type Resolved = {
 };
 
 export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
-export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item" | "number";
+export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item" | "number" | "fix";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
 export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price" | "habit";
 

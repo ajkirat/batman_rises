@@ -1345,4 +1345,23 @@ describe.skipIf(!up)("talking like a person", () => {
     await send(phone, "500 petrol");
     expect((await live(db)).map((x) => x.amountMinor)).toEqual([3000, 50000]);
   });
+
+  it("'No' to a doubtful reading asks what to change, and the change is applied", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [28, 30, 32]) await send(phone, `veg puff ${a}`);
+    expect(all(await send(phone, "veg puff 300"))).toMatch(/usually/i);
+    expect(all(await send(phone, "No"))).toMatch(/What should I change/i);
+    expect(all(await send(phone, "The amount"))).toMatch(/how much/i);
+    expect(all(await send(phone, "31"))).toMatch(/Recorded/);
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([2800, 3000, 3200, 3100]);
+  });
+
+  it("'Cancel it' after a doubtful reading saves nothing", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [28, 30, 32]) await send(phone, `veg puff ${a}`);
+    await send(phone, "veg puff 300");
+    await send(phone, "No");
+    await send(phone, "Cancel it");
+    expect(await live(db)).toHaveLength(3);
+  });
 });

@@ -348,6 +348,10 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
   }
   if (question.options.length) {
     let o = a.kind === "option" ? question.options[a.i] : undefined;
+    if (o?.id === "cancel") {
+      if (!(await claim(env, id))) return [{ text: t(lang, "stale") }];
+      return [{ text: t(lang, "cancelled") }, ...(await runBatch(env, p))];
+    }
     if (o?.id === "other") return [{ text: t(lang, "ask.type_name") }]; // keeps the question open; the next typed name answers it
     if (!o && a.kind === "text" && question.kind === "party") {
       const name = a.text.replace(/\s+/g, " ").trim();
@@ -388,6 +392,22 @@ async function answerConfirm(env: Env, id: string, p: ConfirmP, a: Answer): Prom
   const { item, txn, alt } = p.current;
   // "Same as usual?" - no means the plain version, not cancelled
   if (a.kind === "no" && alt) return runBatch(env, p, [{ txn: alt, idx: item.idx, asked: true }]);
+  // "No" to a doubtful reading: ask what to change instead of throwing the entry away
+  if (a.kind === "no" && ["low", "price", "unusual", "ungrounded"].includes(p.current.reason)) {
+    const m = txn.meta as { quantity?: number; unit?: string };
+    const draft: Draft = { ...item.draft, type: txn.type, amount: txn.amountMinor / 100, category: txn.categorySlug, description: txn.description, date: txn.date, paymentMode: txn.paymentMode, party: txn.partyName, partyKind: txn.partyKind, quantity: m.quantity ?? null, unit: m.unit ?? null, confidence: 0.9 };
+    const question: Question = {
+      kind: "fix",
+      options: [
+        { id: "amt", label: "opt.fix_amount", patch: { amount: null }, skip: [p.current.reason] },
+        { id: "what", label: "opt.fix_what", patch: { type: null, category: null, ambiguity: null }, skip: [p.current.reason] },
+        { id: "cancel", label: "opt.fix_cancel", patch: {} },
+      ],
+      params: { line: toLine(env, { ...txn, categoryName: env.ctx.cats.find((c) => c.slug === txn.categorySlug)?.name ?? null }) },
+    };
+    const nid = await createPending(env, "CLARIFY", { ...p, current: { item: { ...item, draft }, question } } satisfies ClarifyP);
+    return [renderQuestion(question, nid, p.lang)];
+  }
   if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }, ...(await runBatch(env, p))];
   return runBatch(env, p, [{ txn, idx: item.idx, asked: true }]);
 }
