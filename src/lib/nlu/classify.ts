@@ -28,7 +28,7 @@ export async function classifyItems(items: string[], ctx: NluContext): Promise<R
     try {
       const res = await fetch(`${process.env.ANTHROPIC_API_BASE ?? "https://api.anthropic.com"}/v1/messages`, {
         method: "POST",
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(6_000),
         headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({ model, max_tokens: 600, tools: [tool], tool_choice: { type: "auto" }, messages: [{ role: "user", content: `${prompt}\n\nAnswer only by calling the ${tool.name} tool.` }] }),
       });

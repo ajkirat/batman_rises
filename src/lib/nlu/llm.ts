@@ -47,7 +47,7 @@ export async function interpretWithLlm(text: string, ctx: NluContext, opts: { ti
     try {
       const res = await fetch(`${base}/v1/messages`, {
         method: "POST",
-        signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 6_000),
         headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({
           model,
