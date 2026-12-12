@@ -32,7 +32,7 @@ import {
   type Actor, type FoundTxn,
 } from "./ledger";
 import { receiveDocument, type DocPending } from "./documents";
-import { loadContext, recentTxns, validationCtx, vocabMemory, type BizContext } from "./context";
+import { invalidateLearning, loadContext, recentTxns, validationCtx, vocabMemory, type BizContext } from "./context";
 import { can, needsStepUp, QUERY_NEEDS_FULL } from "./permissions";
 import { TYPE_LABEL } from "../lang/messages";
 import { labelFor, optTitle, renderQuestion, renderRecorded, runQuery, shortLine, yesNoButtons, type OutMsg, type SavedItem } from "./respond";
@@ -58,6 +58,10 @@ export type Deps = {
   /** Returns a one-time dashboard sign-in URL for this member, or null when the dashboard is not configured */
   dashboardUrl?: (m: { id: string; businessId: string }) => Promise<string | null>;
   now?: Date;
+  /** Work that does not have to finish before the reply is sent (logging). The caller awaits these after sending. Without it they are awaited before returning. */
+  after?: (p: Promise<unknown>) => void;
+  /** Filled with milliseconds spent in each stage, for timing logs */
+  timings?: Record<string, number>;
 };
 
 type Member = NonNullable<Awaited<ReturnType<typeof findMember>>>;
@@ -108,8 +112,13 @@ const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutMsg[]> {
   const now = deps.now ?? new Date();
   let lang: Lang = "en";
+  const t0 = Date.now();
+  const tm = (k: string, since: number) => { if (deps.timings) deps.timings[k] = Date.now() - since; };
+  const later: Promise<unknown>[] = [];
+  const defer = (p: Promise<unknown>) => { p.catch((e) => console.error("deferred write failed:", e)); later.push(p); };
   try {
     const member = await findMember(inb.from);
+    tm("member", t0);
     if (!member) return await onboard(inb, now);
     if (!member.active) return [{ text: t("en", "unregistered") }];
     const biz = member.business;
@@ -121,16 +130,19 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
     lang = ((biz.preferredLanguage as Lang | null) ?? det?.lang ?? (member.lastLanguage as Lang | null) ?? "en") as Lang;
     const addr = text ? addressTerm(text) : null;
     if ((det?.lang && det.lang !== member.lastLanguage) || (addr && addr !== member.address)) {
-      await db.member.update({ where: { id: member.id }, data: { ...(det?.lang ? { lastLanguage: det.lang } : {}), ...(addr ? { address: addr } : {}) } });
+      defer(db.member.update({ where: { id: member.id }, data: { ...(det?.lang ? { lastLanguage: det.lang } : {}), ...(addr ? { address: addr } : {}) } }));
       if (addr) member.address = addr;
     }
 
+    const t1 = Date.now();
     const pending = await openPending(db, member.id, now);
     const sensitive = pending?.kind === "STEP_UP";
-    await db.message.create({ data: { businessId: "", memberId: member.id, direction: "IN", waMessageId: inb.messageId, kind: inb.buttonId ? "button" : inb.method.toLowerCase(), language: det?.lang ?? null, textEnc: !sensitive && text ? encrypt(text) : null } });
+    defer(db.message.create({ data: { businessId: "", memberId: member.id, direction: "IN", waMessageId: inb.messageId, kind: inb.buttonId ? "button" : inb.method.toLowerCase(), language: det?.lang ?? null, textEnc: !sensitive && text ? encrypt(text) : null } }));
 
-    const ctx = await loadContext(db, { today, businessType: biz.type, vocab: (biz.settings as { vocab?: unknown } | null)?.vocab });
-    const hints = (await db.message.count({ where: { direction: "OUT" } })) < 8;
+    const [ctx, outCount] = await Promise.all([loadContext(db, { today, businessType: biz.type, vocab: (biz.settings as { vocab?: unknown } | null)?.vocab, key: biz.id }), db.message.count({ where: { direction: "OUT" }, take: 8 })]);
+    const hints = outCount < 8;
+    tm("context", t1);
+    const t2 = Date.now();
     const env: Env = { db, biz, member, actor: { id: member.id, name: member.name, channel: "whatsapp" }, lang, today, now, ctx, hints, text, deps };
 
     // features they have found on their own (so we never tip about those)
@@ -150,7 +162,11 @@ export async function handleMessage(inb: Inbound, deps: Deps = {}): Promise<OutM
 
     if (!(inb.buttonId && /^a:rec/.test(inb.buttonId))) out.push(...(await dueRecurringPrompts(env)));
     if (inb.method === "VOICE" && text) out.unshift({ text: t(env.lang, "voice.heard", { text }) });
-    await logOut(db, member.id, out, env.lang);
+    tm("engine", t2);
+    defer(logOut(db, member.id, out, env.lang));
+    if (!deps.after) await Promise.all(later);
+    else for (const p of later) deps.after(p);
+    tm("total", t0);
     return out;
   } catch (e) {
     console.error("handleMessage failed:", e);
@@ -338,6 +354,7 @@ async function flush(env: Env, batch: Batch, ready: Ready[]): Promise<OutMsg[]> 
 }
 
 async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: Inbound): Promise<OutMsg[] | null> {
+  invalidateLearning(env.biz.id); // an answer teaches the shop: the next message should already know it
   const { item, question } = p.current;
   const lang = p.lang;
   let patch: Partial<Draft> | null = null;
@@ -522,6 +539,7 @@ async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boole
 }
 
 async function execEdit(env: Env, txnId: string, next: Resolved, learn: { slug: string; alias: string } | null = null): Promise<OutMsg[]> {
+  invalidateLearning(env.biz.id);
   try {
     await replaceTransaction(env.db, txnId, next, env.actor, { language: env.lang, method: "TEXT", confirmation: "USER_CONFIRMED" });
   } catch (e) {
@@ -569,6 +587,7 @@ async function execUndo(env: Env, txnId: string, more: string[] = []): Promise<O
     const f = await getLiveTxn(env.db, id);
     if (!f) continue;
     try {
+      invalidateLearning(env.biz.id);
       await reverseTransaction(env.db, id, env.actor);
       lines.push(toLine(env, f));
     } catch (e) {

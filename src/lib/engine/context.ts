@@ -17,8 +17,26 @@ export function vocabMemory(v: unknown): Record<string, { kind: "sale" | "expens
 export type BizContext = { cats: CatInfo[]; parties: PartyInfo[]; stats: Awaited<ReturnType<typeof categoryStats>>; prices: Record<string, PriceStat>; habits: Record<string, Habit>; nlu: NluContext };
 
 /** Everything the interpreter and validator need to know about one business. Loaded fresh per message; small for the businesses we serve. */
-export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string; vocab?: unknown }): Promise<BizContext> {
-  const [catRows, parties, stats, items, habits] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), categoryStats(db, o.today), itemKnowledge(db, o.today), itemHabits(db, o.today)]);
+// What the shop has learned from its own history is the heaviest part of every message (thousands of rows) and changes slowly,
+// so it is kept for a minute. Anything that changes the learning (a correction, an undo, a taught word) clears it at once.
+type Learned = { stats: BizContext["stats"]; items: Awaited<ReturnType<typeof itemKnowledge>>; habits: BizContext["habits"] };
+const learnedCache = new Map<string, { at: number; today: string; v: Promise<Learned> }>();
+const LEARNED_TTL_MS = 60_000;
+export const invalidateLearning = (businessId: string) => { learnedCache.delete(businessId); };
+
+function loadLearned(db: TenantDb, key: string | undefined, today: DateStr): Promise<Learned> {
+  const fresh = () => Promise.all([categoryStats(db, today), itemKnowledge(db, today), itemHabits(db, today)]).then(([stats, items, habits]) => ({ stats, items, habits }));
+  if (!key || process.env.VITEST) return fresh();
+  const hit = learnedCache.get(key);
+  if (hit && hit.today === today && Date.now() - hit.at < LEARNED_TTL_MS) return hit.v;
+  const v = fresh();
+  learnedCache.set(key, { at: Date.now(), today, v });
+  v.catch(() => learnedCache.delete(key));
+  return v;
+}
+
+export async function loadContext(db: TenantDb, o: { today: DateStr; businessType: string; vocab?: unknown; key?: string }): Promise<BizContext> {
+  const [catRows, parties, { stats, items, habits }] = await Promise.all([db.category.findMany({ where: { archived: false } }), loadParties(db), loadLearned(db, o.key, o.today)]);
   const cats: CatInfo[] = catRows.map((c) => ({ slug: c.slug, name: c.name, kind: c.kind, aliases: c.aliases }));
   return {
     cats, parties, stats, prices: items.prices, habits,
