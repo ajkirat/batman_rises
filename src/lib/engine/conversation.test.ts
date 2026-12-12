@@ -366,7 +366,7 @@ describe.skipIf(!up)("tap-only follow-ups", () => {
     expect(hello[0].list!.rows.length).toBeGreaterThanOrEqual(8);
     const today = await tap(phone, "m:today");
     expect(all(today)).toContain("₹300");
-    expect(today[today.length - 1].buttons![0].id).toBe("a:menu");
+    expect(today[today.length - 1].buttons!.at(-1)!.id).toBe("a:menu");
   });
 
   it("language is changed by tapping, and staff cannot change it", async () => {
@@ -1401,5 +1401,59 @@ describe.skipIf(!up)("talking like a person", () => {
     await send(phone, "milk 300");
     const r = await send(phone, "how much did I spend today?");
     expect(r.some((m) => m.image)).toBe(false);
+  });
+
+  it("'how much?' offers the amounts this shop usually uses, and a tap answers it", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [100, 120, 140]) await send(phone, `milk ${a}`);
+    await db.transaction.updateMany({ data: { createdAt: new Date(Date.now() - 3_600_000) } }); // old enough not to count as a repeat
+    const q = await send(phone, "milk");
+    const btns = q.flatMap((m) => m.buttons ?? []);
+    expect(btns.map((b) => b.title)).toEqual(["₹100", "₹120", "₹140"]);
+    expect(all(await tap(phone, btns[1].id))).toMatch(/Recorded/);
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([10000, 12000, 14000, 12000]);
+  });
+
+  it("typing still answers 'how much?' even when buttons are shown", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [100, 120, 140]) await send(phone, `milk ${a}`);
+    await send(phone, "milk");
+    expect(all(await send(phone, "135"))).toMatch(/Recorded/);
+    expect((await live(db)).map((x) => x.amountMinor)).toContain(13500);
+  });
+
+  it("answers to questions come with one-tap follow-ups, and the tap re-asks with another period", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 300");
+    const a = await send(phone, "how much did I spend today?");
+    const chips = a.flatMap((m) => m.buttons ?? []);
+    expect(chips.map((b) => b.title)).toEqual(["Yesterday", "This week", "Menu"]);
+    const week = await tap(phone, chips[1].id);
+    expect(all(week)).toMatch(/300/);
+    expect(week.flatMap((m) => m.buttons ?? []).map((b) => b.title)).toEqual(["Today", "This month", "Menu"]);
+  });
+
+  it("part payment offers a quarter, half and three quarters of what is owed", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "ramesh ko 1000 udhaar diya");
+    const party = await db.party.findFirstOrThrow();
+    const how = await tap(phone, `a:gotpay:${party.id}`);
+    const part = await tap(phone, how[0].buttons!.find((b) => b.id.endsWith(":part"))!.id);
+    const chips = part[0].buttons!;
+    expect(chips.map((b) => b.title)).toEqual(["¼ · ₹250", "½ · ₹500", "¾ · ₹750"]);
+    await tap(phone, chips[1].id);
+    const rows = await live(db);
+    expect(rows.map((x) => [x.type, x.amountMinor])).toEqual([["CREDIT_GIVEN", 100000], ["CUSTOMER_PAYMENT", 50000]]);
+  });
+
+  it("cash: one tap says it matches the books; 'it is different' asks for the count", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const c = await tap(phone, "m:cash");
+    const btns = c.flatMap((m) => m.buttons ?? []);
+    expect(btns.map((b) => b.title)).toEqual(["Matches books", "It is different", "Menu"]);
+    expect(all(await tap(phone, btns[0].id))).toMatch(/matches/i);
+    await tap(phone, btns[1].id);
+    expect(all(await send(phone, "250"))).toMatch(/Counted ₹250/);
+    expect(await db.cashCount.count()).toBe(2);
   });
 });

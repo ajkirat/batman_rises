@@ -56,6 +56,16 @@ export type Outcome =
 
 const opt = (id: string, label: MsgKey, patch: Partial<Draft>, skip?: string[]): Option => ({ id, label, patch, skip });
 
+/** Amounts this shop usually pays or charges for the item, as one-tap answers. Not offered when a quantity is known (the total would be a guess). */
+function amountChips(d: Draft, ctx: ValidationCtx): Option[] {
+  if (d.quantity || !d.description || !ctx.itemPrices) return [];
+  const k = itemKey(d.description);
+  if (!k) return [];
+  const sides = d.type === "INCOME" ? ["s"] : d.type ? ["e"] : ["e", "s"];
+  const st = sides.map((s) => ctx.itemPrices![`${s}:${k}`]).find((x) => x?.common?.length);
+  return (st?.common ?? []).map((c) => ({ ...opt(`amt${c}`, "opt.keep", { amount: c / 100 }), rawLabel: fmt(c) }));
+}
+
 const key = (s: string) => normalize(s).split(" ").map(fold).join(" ");
 
 /** Find who a name refers to. Exact name or alias first, then a unique first-name match, then one typo on a name of 5+ letters. */
@@ -104,7 +114,7 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   const what = d.description ?? d.category ?? d.party ?? "";
 
   // 1. Never assume an amount.
-  if (d.amount === null || !Number.isFinite(d.amount) || d.amount <= 0) return ask(d, { kind: "amount", options: [], params: { what: what || "this" } });
+  if (d.amount === null || !Number.isFinite(d.amount) || d.amount <= 0) return ask(d, { kind: "amount", options: amountChips(d, ctx), params: { what: what || "this" } });
   const amountMinor = rupeesToMinor(d.amount);
   if (d.amount > MAX_SANE_RUPEES) return ask(d, { kind: "amount", options: [], params: { what: what || "this" } });
   const amt = fmt(amountMinor);

@@ -24,7 +24,7 @@ describe("learning a shop's own words", () => {
   it("typical price needs 3+ entries and is the median, per direction", () => {
     const k = learnItems([row("tea", "INCOME", 1000, "tea_sales"), row("tea", "INCOME", 1000, "tea_sales"), row("tea", "INCOME", 1500, "tea_sales"), row("tea", "EXPENSE", 90000, "groceries")]).prices;
     const key = itemKey("tea")!;
-    expect(k[`s:${key}`]).toEqual({ medianMinor: 1000, n: 3 });
+    expect(k[`s:${key}`]).toMatchObject({ medianMinor: 1000, n: 3 });
     expect(k[`e:${key}`]).toBeUndefined();
   });
 });

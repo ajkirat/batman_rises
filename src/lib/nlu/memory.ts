@@ -7,7 +7,7 @@ import { incomeFor, productOf } from "./products";
 import type { Draft, Interpretation } from "./schema";
 
 export type MemoryHit = { kind: "sale" | "expense"; slug: string };
-export type PriceStat = { medianMinor: number; n: number };
+export type PriceStat = { medianMinor: number; n: number; /** up to three amounts this shop uses for it, lowest first (for one-tap answers) */ common?: number[] };
 export type ItemRow = { description: string | null; type: string; amountMinor: number; slug: string | null; corrected: boolean; at: number };
 export type ItemKnowledge = { memory: Record<string, MemoryHit>; prices: Record<string, PriceStat> };
 
@@ -56,7 +56,12 @@ export function learnItems(rows: ItemRow[]): ItemKnowledge {
   for (const [k, list] of amounts) {
     if (list.length < 3) continue;
     const s = [...list].sort((a, b) => a - b);
-    prices[k] = { medianMinor: s[Math.floor(s.length / 2)], n: s.length };
+    // the most repeated amounts first, newest first among ties (the rows arrive newest first); then whatever is most recent
+    const count = new Map<string, number>();
+    for (const a of list) count.set(String(a), (count.get(String(a)) ?? 0) + 1);
+    const distinct = [...count.keys()].map(Number);
+    const common = [...distinct].sort((x, y) => (count.get(String(y)) ?? 0) - (count.get(String(x)) ?? 0)).slice(0, 3).sort((x, y) => x - y);
+    prices[k] = { medianMinor: s[Math.floor(s.length / 2)], n: s.length, common };
   }
   return { memory, prices };
 }

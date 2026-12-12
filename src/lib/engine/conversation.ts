@@ -25,7 +25,7 @@ import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey, priceKey } from "../nlu/memory";
 import { hasCue, looksLikeNarration, readNarration } from "../nlu/teach";
 import { blankDraft, type Draft, type Interpretation, type QuerySpec, type Target } from "../nlu/schema";
-import { resolvePeriod, shortDate, type Period } from "../dates";
+import { PERIOD_NAMES, resolvePeriod, shortDate, type Period } from "../dates";
 import { cardForPeriod } from "./summary-card";
 import { normalize } from "../text";
 import {
@@ -86,7 +86,7 @@ type EditP = { mode: "edit" | "undo"; candidates: string[]; change: Change | nul
 type PhoneP = { phoneFor: string };
 type TeamP = { teamRole: "MANAGER" | "ACCOUNTANT" | "STAFF" };
 const TEAM_ROLES = ["STAFF", "ACCOUNTANT", "MANAGER"] as const;
-type TypedAmountP = { budgetFor?: string; recNew?: string; recOnce?: string };
+type TypedAmountP = { budgetFor?: string; recNew?: string; recOnce?: string; cashCount?: boolean };
 type ReverseP = { txnId: string; lang: Lang };
 type EditConfirmP = { txnId: string; next: Resolved; lang: Lang };
 type Learn = { slug: string; alias: string };
@@ -284,7 +284,7 @@ async function answerPending(env: Env, p: { id: string; kind: string; payload: P
     case "CLARIFY":
       if ((payload as TeamP).teamRole) return answerTeam(env, p.id, payload as TeamP, inb);
       if ((payload as { phoneFor?: string }).phoneFor) return answerPhone(env, p.id, payload as PhoneP, inb);
-      if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
+      if ((payload as TypedAmountP).budgetFor || (payload as TypedAmountP).cashCount || (payload as TypedAmountP).recNew || (payload as TypedAmountP).recOnce) return answerTypedAmount(env, p.id, payload as TypedAmountP, inb);
       return answerClarify(env, p.id, payload as ClarifyP, a, inb);
     case "CONFIRM_TXNS": return answerConfirm(env, p.id, payload as ConfirmP, a);
     case "CONFIRM_EDIT": return answerEditPick(env, p.id, payload as EditP, a);
@@ -386,7 +386,7 @@ async function answerClarify(env: Env, id: string, p: ClarifyP, a: Answer, inb: 
     if (!(await claim(env, id))) return [{ text: t(lang, "stale") }];
     return [{ text: t(lang, "cancelled") }, ...(await runBatch(env, p))];
   }
-  if (question.options.length) {
+  if (question.options.length && !(a.kind === "text" && question.kind === "amount")) {
     let o = a.kind === "option" ? question.options[a.i] : undefined;
     if (o?.id === "cancel") {
       if (!(await claim(env, id))) return [{ text: t(lang, "stale") }];
@@ -688,10 +688,11 @@ const toResolved = (f: FoundTxn): Resolved => ({
 });
 
 /** Ask for an amount by typing, then record through the normal validator (so every safety check still applies). */
-async function askAmountFor(env: Env, draft: Draft, who: string): Promise<OutMsg[]> {
-  const question: Question = { kind: "amount", options: [], params: { what: who } };
-  await createPending(env, "CLARIFY", { msgId: null, method: "TEXT", lang: env.lang, queue: [], current: { item: { draft, idx: 0, skip: [], asked: true }, question } } satisfies ClarifyP);
-  return [{ text: t(env.lang, "ud.how_much", { name: who }) }];
+async function askAmountFor(env: Env, draft: Draft, who: string, chips: { label: string; amount: number }[] = []): Promise<OutMsg[]> {
+  const options: Question["options"] = chips.map((c) => ({ ...({ id: `amt${c.amount}`, label: "opt.keep" as MsgKey, patch: { amount: c.amount } } as const), rawLabel: c.label }));
+  const question: Question = { kind: "amount", options, params: { what: who } };
+  const id = await createPending(env, "CLARIFY", { msgId: null, method: "TEXT", lang: env.lang, queue: [], current: { item: { draft, idx: 0, skip: [], asked: true }, question } } satisfies ClarifyP);
+  return [{ text: t(env.lang, "ud.how_much", { name: who }), ...(options.length ? { buttons: options.map((o, i) => ({ id: `q:${id}:${i}`, title: o.rawLabel! })) } : {}) }];
 }
 
 // Gentle guidance (engine/coach.ts): it learns from what happens after a tip, and is saved on the member
@@ -808,6 +809,7 @@ async function answerTypedAmount(env: Env, pendingId: string, p: TypedAmountP, i
   if (!(await claim(env, pendingId))) return [{ text: t(env.lang, "stale") }];
   const lang = env.lang;
   const menuBtn = { id: "a:menu", title: t(lang, "btn.menu") };
+  if (p.cashCount) return recordCashCount(env, minor);
   if (p.budgetFor) {
     const slug = p.budgetFor === "total" ? null : p.budgetFor;
     const existing = await env.db.budget.findFirst({ where: { categorySlug: slug } });
@@ -1119,7 +1121,10 @@ async function handleUdhaar(env: Env, verb: string, id: string | undefined, arg2
       ? { ...blankDraft(), type: "CREDIT_GIVEN", party: p.name, partyKind: p.kind, paymentMode: "CREDIT", category: "sales", confidence: 0.95 }
       : { ...blankDraft(), type: bal > 0 ? "CUSTOMER_PAYMENT" : "SUPPLIER_PAYMENT", party: p.name, partyKind: p.kind, paymentMode: "CASH", confidence: 0.95 };
     if (verb === "settle" && arg2 === "full") return runBatch(env, { msgId: null, method: "TEXT", lang, queue: [{ draft: { ...draft, amount: Math.abs(bal) / 100 }, idx: 0, skip: [], asked: true }] });
-    return askAmountFor(env, draft, p.name);
+    // part payment: a quarter, half or three quarters of what is owed in one tap (whole rupees), or type any amount
+    const whole = Math.floor(Math.abs(bal) / 100);
+    const chips = verb === "settle" ? ([[1, 4, "¼"], [1, 2, "½"], [3, 4, "¾"]] as const).map(([n, d, sym]) => ({ amount: Math.floor((whole * n) / d), label: `${sym} · ${formatINR(Math.floor((whole * n) / d) * 100)}` })).filter((c) => c.amount >= 1 && c.amount < whole) : [];
+    return askAmountFor(env, draft, p.name, chips);
   }
 
   if (verb === "remind") {
@@ -1148,9 +1153,24 @@ async function handleAction(env: Env, id: string): Promise<OutMsg[]> {
     if (!q) return [{ text: t(lang, "stale") }];
     if (!can(role, "query.full") && (q.period !== "today" || q.metric !== "spend")) return [{ text: t(lang, "perm.denied") }];
     const spec = { metric: q.metric, period: q.period, from: null, to: null, category: null, item: null, party: null, minAmount: null, maxAmount: null, breakdown: false, limit: null };
-    return [withMenu(await runQuery(spec, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env)];
+    return answerQuery(env, spec);
   }
   switch (verb) {
+    case "qf": {
+      const last = getCoach(env).lastQuery?.spec as QuerySpec | undefined;
+      const period = (PERIOD_NAMES as readonly string[]).includes(arg) ? (arg as QuerySpec["period"]) : null;
+      if (!period || !can(role, "query.full")) return [{ text: t(lang, "stale") }];
+      return answerQuery(env, { ...(last ?? { metric: "spend", category: null, item: null, party: null, minAmount: null, maxAmount: null, breakdown: false, limit: null }), period, from: null, to: null } as QuerySpec);
+    }
+    case "cashok": {
+      if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
+      return recordCashCount(env, (await balances(env.db)).cashMinor);
+    }
+    case "cashdiff": {
+      if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
+      await createPending(env, "CLARIFY", { cashCount: true } satisfies TypedAmountP);
+      return [{ text: t(lang, "cash.ask") }];
+    }
     case "menu": return [menuList(env, t(lang, "menu.head"))];
     case "howto": return [{ text: t(lang, "howto.examples"), buttons: [{ id: "a:menu", title: t(lang, "btn.menu") }] }];
     case "tour": return handleTour(env, arg);
@@ -1340,6 +1360,33 @@ function markNumber(env: Env, text: string, d: Draft) {
   d.ambiguity = "number";
 }
 
+const CHIP_METRICS = new Set(["spend", "income", "summary", "net", "top_expenses"]);
+const CHIP_PERIODS: Record<string, string[]> = { today: ["yesterday", "this_week"], yesterday: ["today", "this_week"], this_week: ["today", "this_month"], this_month: ["today", "this_week"] };
+
+/** Answer a question: the picture for a summary, the numbers, and one-tap follow-ups ("Yesterday", "This week") so the next question needs no typing. */
+async function answerQuery(env: Env, spec: QuerySpec): Promise<OutMsg[]> {
+  const { lang } = env;
+  await setCoach(env, { ...getCoach(env), lastQuery: { spec, at: env.now.getTime() } });
+  let answer = await runQuery(spec, { db: env.db, today: env.today, lang, categories: env.ctx.cats });
+  if (!answer.buttons && !answer.list) {
+    const mine = [...(CHIP_METRICS.has(spec.metric) && can(env.member.role, "query.full") && !spec.from ? (CHIP_PERIODS[spec.period ?? "today"] ?? ["today", "this_month"]) : [])];
+    const chips = mine.map((p) => ({ id: `a:qf:${p}`, title: t(lang, `qf.${p}` as MsgKey) }));
+    const cash = spec.metric === "cash_balance" && can(env.member.role, "record") ? [{ id: "a:cashok", title: t(lang, "btn.cash_ok") }, { id: "a:cashdiff", title: t(lang, "btn.cash_diff") }] : [];
+    answer = { ...answer, buttons: [...chips, ...cash, { id: "a:menu", title: t(lang, "btn.menu") }].slice(0, 3) };
+  }
+  const pic = spec.metric === "summary" && !spec.category && !spec.item && !spec.party ? await receiptPicture(env, spec) : null;
+  return pic ? [pic, answer] : [answer];
+}
+
+/** Records a cash count against what the books say, and says whether it matches. */
+async function recordCashCount(env: Env, counted: number): Promise<OutMsg[]> {
+  const expected = (await balances(env.db)).cashMinor;
+  await env.db.cashCount.create({ data: { businessId: "", memberId: env.member.id, countedMinor: counted, expectedMinor: expected } });
+  const diff = counted - expected;
+  const key: MsgKey = diff === 0 ? "cash.match" : diff < 0 ? "cash.short" : "cash.over";
+  return [{ text: `${t(env.lang, key, { counted: formatINR(counted), expected: formatINR(expected), diff: formatINR(Math.abs(diff)) })}\n${t(env.lang, "cash.saved")}`, buttons: [{ id: "a:menu", title: t(env.lang, "btn.menu") }] }];
+}
+
 /** The receipt-style picture for an asked-for summary. Null on any trouble: the text answer always goes out. */
 async function receiptPicture(env: Env, q: QuerySpec): Promise<OutMsg | null> {
   try {
@@ -1416,10 +1463,7 @@ async function followUpQuery(env: Env, text: string): Promise<OutMsg[] | null> {
   const spec = readQueryFollowUp(text, lq.spec as QuerySpec, (q) => interpretByRules(q, env.ctx.nlu).query);
   if (!spec) return null;
   if (!can(env.member.role, "query.full") && (spec.period !== "today" || QUERY_NEEDS_FULL.has(spec.metric))) return null;
-  await setCoach(env, { ...getCoach(env), lastQuery: { spec, at: env.now.getTime() } });
-  const answer = withMenu(await runQuery(spec, { db: env.db, today: env.today, lang: env.lang, categories: env.ctx.cats }), env);
-  const pic = spec.metric === "summary" && !spec.category && !spec.item && !spec.party ? await receiptPicture(env, spec) : null;
-  return pic ? [pic, answer] : [answer];
+  return answerQuery(env, spec);
 }
 
 async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
@@ -1473,11 +1517,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
     case "query": {
       if (!i.query) return [{ text: t(lang, "q.unclear") }];
       if (!can(role, "query.full") && (i.query.period !== "today" || QUERY_NEEDS_FULL.has(i.query.metric))) return [{ text: t(lang, "perm.denied") }];
-      await setCoach(env, { ...getCoach(env), lastQuery: { spec: i.query, at: env.now.getTime() } });
-      const answer = withMenu(await runQuery(i.query, { db: env.db, today: env.today, lang, categories: env.ctx.cats }), env);
-      // asking for a summary gets the receipt-style picture too, when it can be drawn
-      const pic = i.query.metric === "summary" && !i.query.category && !i.query.item && !i.query.party ? await receiptPicture(env, i.query) : null;
-      return pic ? [pic, answer] : [answer];
+      return answerQuery(env, i.query);
     }
 
     case "edit": return i.edit ? startEdit(env, i.edit.target, i.edit.change) : [{ text: t(lang, "edit.notfound") }];
@@ -1486,11 +1526,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
     case "cash_count": {
       if (!can(role, "record") || i.cashCount === null) return [{ text: t(lang, "unknown") }];
       const counted = rupeesToMinor(i.cashCount);
-      const expected = (await balances(env.db)).cashMinor;
-      await env.db.cashCount.create({ data: { businessId: "", memberId: env.member.id, countedMinor: counted, expectedMinor: expected } });
-      const diff = counted - expected;
-      const key: MsgKey = diff === 0 ? "cash.match" : diff < 0 ? "cash.short" : "cash.over";
-      return [{ text: `${t(lang, key, { counted: formatINR(counted), expected: formatINR(expected), diff: formatINR(Math.abs(diff)) })}\n${t(lang, "cash.saved")}` }];
+      return recordCashCount(env, counted);
     }
 
     case "set_language": {
