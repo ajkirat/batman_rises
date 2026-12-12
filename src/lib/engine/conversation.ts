@@ -431,13 +431,14 @@ async function answerConfirm(env: Env, id: string, p: ConfirmP, a: Answer): Prom
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 async function answerDocument(env: Env, id: string, p: DocPending, a: Answer): Promise<OutMsg[] | null> {
-  if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
+  if (a.kind !== "yes" && a.kind !== "no" && !(a.kind === "option" && a.i === 0 && p.alt)) return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
   if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
   if (a.kind === "no") {
     await env.db.document.update({ where: { id: p.documentId }, data: { status: "DISCARDED" } });
     return [{ text: t(p.lang, "cancelled") }];
   }
-  const s = await recordTransaction(env.db, p.txn, env.actor, { language: p.lang, method: "IMAGE", confirmation: "USER_CONFIRMED", documentId: p.documentId, sourceMessageId: `doc:${p.documentId}`, sourceIndex: 0 });
+  const chosen = a.kind === "option" && p.alt ? p.alt : p.txn; // the other button: the bill was the other way round
+  const s = await recordTransaction(env.db, chosen, env.actor, { language: p.lang, method: "IMAGE", confirmation: "USER_CONFIRMED", documentId: p.documentId, sourceMessageId: `doc:${p.documentId}`, sourceIndex: 0 });
   await env.db.document.update({ where: { id: p.documentId }, data: { status: "CONFIRMED" } });
   void s;
   return [{ text: t(p.lang, "doc.saved", { amt: formatINR(p.txn.amountMinor) }) }];
@@ -1360,7 +1361,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (inb.method === "IMAGE" || inb.method === "DOCUMENT") {
     if (!can(env.member.role, "record")) return [{ text: t(env.lang, "perm.denied") }];
     if (!inb.media) return [{ text: t(env.lang, "doc.unreadable") }];
-    return receiveDocument({ db: env.db, ctx: env.ctx, lang: env.lang, today: env.today, actor: env.actor, createPending: (p) => createPending(env, "CONFIRM_DOCUMENT", p) }, inb.media, env.text);
+    return receiveDocument({ bizName: env.biz.name, db: env.db, ctx: env.ctx, lang: env.lang, today: env.today, actor: env.actor, createPending: (p) => createPending(env, "CONFIRM_DOCUMENT", p) }, inb.media, env.text);
   }
   const text = env.text;
   if (!text) return [{ text: t(env.lang, "unknown") }];

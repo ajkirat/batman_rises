@@ -1376,4 +1376,14 @@ describe.skipIf(!up)("talking like a person", () => {
     expect(text).toMatch(/Best seller today: Veg puff/);
     expect(text).toMatch(/Customers owe you ₹500/);
   });
+
+  it("a voice note follows the same sale-or-expense logic as typing", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    const v = (text: string) => handleMessage({ from: phone, messageId: `v${Date.now()}${Math.random()}`, method: "VOICE", text });
+    expect(all(await v("veg puff 30"))).toMatch(/I heard/);
+    expect(all(await v("newspaper 30"))).toMatch(/sell to customers/i);
+    const rows = await live(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].type).toBe("INCOME");
+  });
 });

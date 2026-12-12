@@ -52,13 +52,30 @@ describe.skipIf(!up)("bill photos (real Postgres, stubbed vision)", () => {
     expect(await db.transaction.count()).toBe(1);
   });
 
-  it("a bill is always an expense, even if the reader calls it a sale", async () => {
+  it("a supplier's bill is an expense, and a plain bill with no sign of being the shop's own is too", async () => {
     const { phone, db } = await newBusiness("tea_shop");
-    stubVision({ ...bill, vendor: "Raju Stores", kind: "sale" });
+    stubVision({ ...bill, vendor: "Raju Stores", kind: "unknown" });
     const r = await photo(phone, "bytes-S");
     await yes(phone, r[0].buttons![0].id);
-    const t = await db.transaction.findFirstOrThrow();
-    expect(["EXPENSE", "PURCHASE"]).toContain(t.type);
+    expect(["EXPENSE", "PURCHASE"]).toContain((await db.transaction.findFirstOrThrow()).type);
+  });
+
+  it("a bill the shop wrote for a customer is offered as a sale, and the other button flips it", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    stubVision({ ...bill, vendor: "Raju Stores", kind: "sale", items: [{ name: "Veg puff", amount: 1180 }] });
+    const r = await photo(phone, "bytes-SALE");
+    expect(r[0].text).toMatch(/sale/i);
+    expect(r[0].buttons).toHaveLength(3);
+    await yes(phone, r[0].buttons![0].id);
+    expect((await db.transaction.findFirstOrThrow()).type).toBe("INCOME");
+  });
+
+  it("'It was spending' on a bill offered as a sale records an expense", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    stubVision({ ...bill, vendor: "Raju Stores", kind: "sale", items: [{ name: "Veg puff", amount: 1180 }] });
+    const r = await photo(phone, "bytes-FLIP");
+    await yes(phone, r[0].buttons![1].id);
+    expect(["EXPENSE", "PURCHASE"]).toContain((await db.transaction.findFirstOrThrow()).type);
   });
 
   it("something that is not a bill is never recorded", async () => {
@@ -72,8 +89,20 @@ describe.skipIf(!up)("bill photos (real Postgres, stubbed vision)", () => {
     const { phone, db } = await newBusiness("tea_shop");
     stubVision({ ...bill, merchant: "Other Shop" });
     const r = await photo(phone, "bytes-D");
-    const id = r[0].buttons![1].id;
+    const id = r[0].buttons![2].id;
     expect((await yes(phone, id))[0].text).toBeTruthy();
     expect(await db.transaction.count()).toBe(0);
+  });
+});
+
+import { billDirection } from "./documents";
+describe("billDirection", () => {
+  const r = (o: object) => ({ merchant: "Raju Stores", items: [{ name: "Sugar", amount: 100 }], kind: "unknown" as const, ...o });
+  it("adds up the evidence", () => {
+    expect(billDirection(r({}), { caption: null }).side).toBe("expense");
+    expect(billDirection(r({ merchant: "Sri Tea Stall" }), { bizName: "Sri Tea Stall", caption: null }).side).toBe("sale");
+    expect(billDirection(r({ kind: "sale" }), { caption: null }).side).toBe("sale");
+    expect(billDirection(r({ kind: "sale" }), { caption: "bought this", supplierNames: ["Raju Stores"] }).side).toBe("expense");
+    expect(billDirection(r({ items: [{ name: "Tea", amount: 50 }] }), { caption: "sold to customer", memory: { tea: { kind: "sale" } } }).side).toBe("sale");
   });
 });
