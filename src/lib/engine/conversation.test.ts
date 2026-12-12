@@ -1303,4 +1303,21 @@ describe.skipIf(!up)("talking like a person", () => {
     for (let i = 0; i < 4; i++) await send(phone, `milk ${100 + i * 7} upi`);
     expect(all(await send(phone, "milk 150 cash"))).toMatch(/Recorded/);
   });
+
+  it("'90 units' after 'veg puff 30' asks each-or-total, and keeps the quantity either way", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "veg puff 30");
+    expect(all(await send(phone, "90 units"))).toMatch(/2,700/);
+    await send(phone, "Yes");
+    const rows = await live(db);
+    expect(rows.map((x) => x.amountMinor)).toEqual([270000]);
+  });
+
+  it("'No' keeps the amount as the total", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "veg puff 30");
+    await send(phone, "90 units");
+    await send(phone, "No");
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([3000]);
+  });
 });

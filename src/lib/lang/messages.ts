@@ -90,6 +90,7 @@ export const MSG = {
   "still_waiting": m("I am waiting for your answer above. Reply with the option, or say \"cancel\".", "ऊपर के सवाल का जवाब दीजिए, या \"cancel\" लिखिए।", "ಮೇಲಿನ ಪ್ರಶ್ನೆಗೆ ಉತ್ತರಿಸಿ, ಅಥವಾ \"cancel\" ಅನ್ನಿ.", "పై ప్రశ్నకు సమాధానం ఇవ్వండి, లేదా \"cancel\" అనండి.", "മുകളിലെ ചോദ്യത്തിന് ഉത്തരം തരൂ, അല്ലെങ്കിൽ \"cancel\" എന്ന് പറയൂ."),
 
   // ---- edit and undo ----
+  "qty.each": m("{what} of {item}: is {each} the price of each, making {total} in all? (No = {each} is the total)", "{what} {item}: क्या {each} हर एक का दाम है, यानी कुल {total}? (नहीं = {each} कुल है)", "{what} {item}: {each} ಒಂದರ ಬೆಲೆಯಾ, ಒಟ್ಟು {total}? (ಇಲ್ಲ = {each} ಒಟ್ಟು)", "{what} {item}: {each} ఒక్కదాని ధరా, మొత్తం {total}? (కాదు = {each} మొత్తం)", "{what} {item}: {each} ഒന്നിന്റെ വിലയാണോ, ആകെ {total}? (അല്ല = {each} ആകെ)"),
   "edit.confirm": m("Change {what}: {old} → {new}?", "{what} बदलूँ: {old} → {new}?", "{what} ಬದಲಿಸಲಾ: {old} → {new}?", "{what} మార్చాలా: {old} → {new}?", "{what} മാറ്റണോ: {old} → {new}?"),
   "edit.notfound": m("I could not find that entry. Tell me the item, date or amount.", "वह एंट्री नहीं मिली। आइटम, तारीख या रकम बताइए।", "ಆ ಎಂಟ್ರಿ ಸಿಗಲಿಲ್ಲ. ಐಟಂ, ದಿನಾಂಕ ಅಥವಾ ಮೊತ್ತ ಹೇಳಿ.", "ఆ ఎంట్రీ కనిపించలేదు. ఐటమ్, తేదీ లేదా మొత్తం చెప్పండి.", "ആ എൻട്രി കണ്ടില്ല. ഇനം, തീയതി അല്ലെങ്കിൽ തുക പറയൂ."),
   "edit.which": m("I found {n} entries. Which one?", "{n} एंट्री मिलीं। कौन सी?", "{n} ಎಂಟ್ರಿ ಸಿಕ್ಕಿವೆ. ಯಾವುದು?", "{n} ఎంట్రీలు దొరికాయి. ఏది?", "{n} എൻട്രികൾ കിട്ടി. ഏതാണ്?"),

@@ -70,3 +70,11 @@ export function readQueryFollowUp(text: string, last: QuerySpec, ask: (q: string
     ...(hasThing ? { item: asked!.item, category: asked!.category, party: asked!.party } : {}),
   };
 }
+
+const UNITS = "units?|pcs|pc|pieces?|nos|numbers?|kgs?|kilos?|gm|grams?|g|litres?|liters?|ltr|l|dozens?|packets?|plates?|cups?|boxes|box|bottles?";
+
+/** "90 units", "2 kg": how many, said after an entry was made. */
+export function readQuantityOnly(text: string): { quantity: number; unit: string } | null {
+  const m = text.trim().match(new RegExp(`^(\\d+(?:\\.\\d+)?)\\s*(${UNITS})\\W*$`, "i"));
+  return m && Number(m[1]) > 0 ? { quantity: Number(m[1]), unit: m[2].toLowerCase() } : null;
+}

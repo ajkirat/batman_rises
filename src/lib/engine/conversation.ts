@@ -19,7 +19,7 @@ import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
 import { readFollowUp } from "../nlu/followup";
-import { readCorrection, readQueryFollowUp, readRepeat, stripSameWay } from "../nlu/dialogue";
+import { readCorrection, readQuantityOnly, readQueryFollowUp, readRepeat, stripSameWay } from "../nlu/dialogue";
 import { interpretByRules } from "../nlu/rules";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey } from "../nlu/memory";
@@ -480,15 +480,16 @@ async function confirmEdit(env: Env, f: FoundTxn, change: Change): Promise<OutMs
   return [{ text: t(env.lang, "edit.confirm", { what: labelFor(f, env.lang), old: r.old, new: r.new }), buttons: yesNoButtons(id, env.lang) }];
 }
 
-async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved; learn?: Learn | null }, a: Answer): Promise<OutMsg[] | null> {
+async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved; learn?: Learn | null; altNext?: Resolved }, a: Answer): Promise<OutMsg[] | null> {
   // Step 2: the person has seen "Change milk: ₹500 → ₹450?" and says yes or no
   if (p.confirm && p.txnId && p.next) {
     if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
     if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
-    if (a.kind === "no") return [{ text: t(p.lang, "cancelled") }];
+    if (a.kind === "no" && !p.altNext) return [{ text: t(p.lang, "cancelled") }];
     const f = await getLiveTxn(env.db, p.txnId);
     if (!f) return [{ text: t(p.lang, "stale") }];
-    return gateFor(env, f, p.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: f.id, next: p.next, learn: p.learn }) : execEdit(env, f.id, p.next, p.learn ?? null);
+    const chosen = a.kind === "no" && p.altNext ? p.altNext : p.next;
+    return gateFor(env, f, chosen.amountMinor) ? askStepUp(env, { action: "edit", txnId: f.id, next: chosen, learn: p.learn }) : execEdit(env, f.id, chosen, p.learn ?? null);
   }
   // Step 1: picking one of several matches
   if (a.kind !== "option") return a.kind === "text" ? null : [{ text: t(p.lang, "still_waiting") }];
@@ -1246,6 +1247,21 @@ async function correctLast(env: Env, text: string): Promise<OutMsg[] | null> {
   return gateFor(env, last, r.next.amountMinor) ? askStepUp(env, { action: "edit", txnId: last.id, next: r.next }) : execEdit(env, last.id, r.next);
 }
 
+/** "90 units" after "veg puff 30": is ₹30 each or the total? Ask once, then keep the quantity either way. */
+async function quantityForLast(env: Env, text: string): Promise<OutMsg[] | null> {
+  if (!can(env.member.role, "edit")) return null;
+  const q = readQuantityOnly(text);
+  if (!q) return null;
+  const last = await lastOwn(env);
+  if (!last || !["INCOME", "EXPENSE", "PURCHASE"].includes(last.type) || last.meta?.quantity) return null;
+  const base = toResolved(last);
+  const total: Resolved = { ...base, meta: { ...base.meta, quantity: q.quantity, unit: q.unit } };
+  const each: Resolved = { ...total, amountMinor: Math.round(last.amountMinor * q.quantity) };
+  const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: [last.id], change: null, lang: env.lang, txnId: last.id, next: each, altNext: total, confirm: true, learn: null });
+  const what = `${q.quantity} ${q.unit}`;
+  return [{ text: t(env.lang, "qty.each", { what, each: formatINR(last.amountMinor), total: formatINR(each.amountMinor), item: last.description ?? "" }), buttons: yesNoButtons(id, env.lang) }];
+}
+
 /** "again", "one more", "milk again": do that entry once more, dated today. */
 async function repeatLast(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
   if (!can(env.member.role, "record")) return null;
@@ -1297,7 +1313,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (!text) return [{ text: t(env.lang, "unknown") }];
   const fu = await followUpLast(env, text);
   if (fu) return fu;
-  const talk = (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));
+  const talk = (await quantityForLast(env, text)) ?? (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));
   if (talk) return talk;
   if (can(env.member.role, "record") && looksLikeNarration(text) && (getCoach(env).teach === "offered" || (hasCue(text).sell && hasCue(text).buy))) return learnFromNarration(env, text);
   const i = await interpret(text, env.ctx.nlu);
