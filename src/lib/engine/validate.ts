@@ -45,7 +45,7 @@ export type Resolved = {
 };
 
 export type Option = { id: string; label: MsgKey; patch: Partial<Draft>; skip?: string[]; rawLabel?: string; cat?: { slug: string; name: string } };
-export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item";
+export type QuestionKind = "amount" | "payee" | "advance_role" | "type" | "party" | "refund" | "transfer" | "withdraw" | "personal" | "direction" | "type_party" | "what_for" | "supplier_no_due" | "customer_no_due" | "which_party" | "date" | "item" | "number";
 export type Question = { kind: QuestionKind; options: Option[]; params: Record<string, string | number> };
 export type ConfirmReason = "low" | "unusual" | "future" | "old" | "duplicate" | "ungrounded" | "big" | "price" | "habit";
 
@@ -108,6 +108,14 @@ export function validateDraft(input: Draft, ctx: ValidationCtx, skip: string[] =
   const amountMinor = rupeesToMinor(d.amount);
   if (d.amount > MAX_SANE_RUPEES) return ask(d, { kind: "amount", options: [], params: { what: what || "this" } });
   const amt = fmt(amountMinor);
+  if (d.ambiguity === "number" && d.amount && !d.quantity) {
+    // "30 veg puff": thirty rupees, or thirty pieces? Say what was understood and let them change it
+    return ask(d, {
+      kind: "number",
+      options: [opt("amt", "opt.n_amount", { ambiguity: null }), opt("qty", "opt.n_qty", { quantity: d.amount, amount: null, ambiguity: null })],
+      params: { n: d.amount, what: d.description ?? what },
+    });
+  }
 
   // 2. Who is the other person?
   let party: PartyInfo | null = null;

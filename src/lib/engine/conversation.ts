@@ -1266,6 +1266,16 @@ async function quantityForLast(env: Env, text: string): Promise<OutMsg[] | null>
   return [{ text: t(env.lang, "qty.each", { what, each: formatINR(last.amountMinor), total: formatINR(each.amountMinor), item: last.description ?? "" }), buttons: yesNoButtons(id, env.lang) }];
 }
 
+/** "30 veg puff": a number before a countable product could be pieces or rupees. Unless the shop's usual price says it is the price, ask. */
+function markNumber(env: Env, text: string, d: Draft) {
+  const m = text.trim().match(/^(\d+(?:\.\d+)?)\s+([^\d]+)$/);
+  if (!m || d.amount !== Number(m[1]) || d.quantity || d.party || d.ambiguity || !d.description || !productOf(d.description) || /(?:₹|rs\.?|rupe)/i.test(text)) return;
+  const key = itemKey(d.description);
+  const st = key ? env.ctx.prices[priceKey(d.type ?? "INCOME", key)] : undefined;
+  if (st && st.n >= 3 && d.amount * 100 >= st.medianMinor * 0.5 && d.amount * 100 <= st.medianMinor * 2) return;
+  d.ambiguity = "number";
+}
+
 /** "again", "one more", "milk again": do that entry once more, dated today. */
 async function repeatLast(env: Env, inb: Inbound, text: string): Promise<OutMsg[] | null> {
   if (!can(env.member.role, "record")) return null;
@@ -1348,6 +1358,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
     case "record": {
       if (!can(role, "record")) return [{ text: t(lang, "perm.denied") }];
       if (!i.drafts.length) return [{ text: t(lang, "unknown") }];
+      if (i.drafts.length === 1) markNumber(env, text, i.drafts[0]);
       const queue: Item[] = i.drafts.map((draft, idx) => ({ draft, idx, skip: [] }));
       return runBatch(env, { msgId: inb.messageId, method: inb.method, lang, queue, ...(queue.length === 1 ? { srcText: text } : {}) });
     }

@@ -1329,4 +1329,20 @@ describe.skipIf(!up)("talking like a person", () => {
     expect(r).not.toMatch(/each/i);
     expect((await live(db)).map((x) => x.amountMinor)).toContain(288000);
   });
+
+  it("'30 veg puff' asks whether 30 is rupees or pieces, and follows the answer", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    expect(all(await send(phone, "30 veg puff"))).toMatch(/amount, or how many/i);
+    expect(await db.transaction.count()).toBe(0);
+    await send(phone, "It is how many");
+    expect(all(await send(phone, "900"))).toMatch(/Recorded/);
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([90000]);
+  });
+
+  it("'veg puff 30' and '500 petrol' are still plain amounts", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "veg puff 30");
+    await send(phone, "500 petrol");
+    expect((await live(db)).map((x) => x.amountMinor)).toEqual([3000, 50000]);
+  });
 });
