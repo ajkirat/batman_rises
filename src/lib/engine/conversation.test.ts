@@ -6,7 +6,8 @@ import { summarize } from "./analytics";
 import { addMember } from "./ledger";
 import { rawDb } from "../db";
 import { phoneHash } from "../crypto";
-import type { OutMsg } from "./respond";
+import { buildSummary, type OutMsg } from "./respond";
+import { todayIn } from "../dates";
 
 const up = await dbUp();
 let mid = 0;
@@ -1183,12 +1184,13 @@ describe.skipIf(!up)("messages sent one after another belong together", () => {
   it("details sent after an entry change that entry: 'milk 300', then 'upi', then 'yesterday'", async () => {
     const { phone, db } = await newBusiness("tea_shop");
     await send(phone, "milk 300");
+    const before = (await live(db))[0].txnDate.getTime();
     expect(all(await send(phone, "upi"))).toMatch(/Updated/);
     expect(all(await send(phone, "yesterday"))).toMatch(/Updated/);
     const rows = await live(db);
     expect(rows).toHaveLength(1);
     expect(rows[0].paymentMode).toBe("UPI");
-    expect(rows[0].txnDate.toISOString().slice(0, 10)).not.toBe(new Date().toISOString().slice(0, 10));
+    expect(before - rows[0].txnDate.getTime()).toBe(86_400_000);
   });
 
   it("'from ramesh' after an entry attaches the person in the book, and an unknown word is not guessed", async () => {
@@ -1363,5 +1365,15 @@ describe.skipIf(!up)("talking like a person", () => {
     await send(phone, "No");
     await send(phone, "Cancel it");
     expect(await live(db)).toHaveLength(3);
+  });
+
+  it("the daily summary names the best seller and the money waiting", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "veg puff 300");
+    await send(phone, "tea 120");
+    await send(phone, "ramesh ko 500 udhaar diya");
+    const text = await buildSummary(db, "DAILY", todayIn("Asia/Kolkata", new Date()), "en");
+    expect(text).toMatch(/Best seller today: Veg puff/);
+    expect(text).toMatch(/Customers owe you ₹500/);
   });
 });

@@ -6,9 +6,10 @@ import { formatINR, pct } from "../money";
 import { MODE_LABEL, TYPE_LABEL, t, type MsgKey } from "../lang/messages";
 import type { QuerySpec } from "../nlu/schema";
 import {
-  byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, type InsightKey, type Summary, type TxnRow,
+  bestSeller, byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, vsUsualDay, type InsightKey, type Summary, type TxnRow,
 } from "./analytics";
 import { balances, loadParties, loadRows, type Balances } from "./ledger";
+import { OVERDUE_DAYS, udhaarBook } from "./udhaar";
 import { findCategory, findParty, type CatInfo, type Question, type Resolved } from "./validate";
 import type { TenantDb } from "../tenant-db";
 
@@ -317,6 +318,33 @@ export async function gatherInsights(db: TenantDb, today: DateStr): Promise<Insi
   return insights({ today, last14, thisWeek, prevWeek, todayRows: last14.filter((r) => r.date === today), payables: parties.map((p) => ({ name: p.name, amountMinor: p.payableMinor })) });
 }
 
+const WEEKDAYS: Record<Lang, string[]> = {
+  en: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+  hi: ["रविवार", "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार"],
+  kn: ["ಭಾನುವಾರ", "ಸೋಮವಾರ", "ಮಂಗಳವಾರ", "ಬುಧವಾರ", "ಗುರುವಾರ", "ಶುಕ್ರವಾರ", "ಶನಿವಾರ"],
+  te: ["ఆదివారం", "సోమవారం", "మంగళవారం", "బుధవారం", "గురువారం", "శుక్రవారం", "శనివారం"],
+  ml: ["ഞായർ", "തിങ്കൾ", "ചൊവ്വ", "ബുധൻ", "വ്യാഴം", "വെള്ളി", "ശനി"],
+};
+
+/** The lines that make the daily message more than numbers: how today compares with a usual day, the best seller, and money waiting on either side. At most four. */
+async function dailyExtras(db: TenantDb, today: DateStr, todayRows: TxnRow[], lang: Lang): Promise<string[]> {
+  const [history, parties, insightList] = await Promise.all([loadRows(db, { from: addDays(today, -56), to: today }), loadParties(db), gatherInsights(db, today)]);
+  const out: string[] = [];
+  const vs = vsUsualDay(todayRows, history, today);
+  if (vs) out.push(t(lang, vs.pct > 0 ? "sum.vs_up" : "sum.vs_down", { diff: formatINR(Math.abs(vs.nowMinor - vs.usualMinor)), day: WEEKDAYS[lang][new Date(`${today}T00:00:00Z`).getUTCDay()], usual: formatINR(vs.usualMinor) }));
+  const best = bestSeller(todayRows);
+  if (best) out.push(t(lang, "sum.best", { name: best.name, amt: formatINR(best.amountMinor) }));
+  const owed = parties.reduce((s, p) => s + Math.max(0, p.receivableMinor), 0);
+  const topay = parties.reduce((s, p) => s + Math.max(0, p.payableMinor), 0);
+  if (owed > 0) {
+    const over = (await udhaarBook(db, today)).filter((d) => d.ageDays >= OVERDUE_DAYS).length;
+    out.push(over ? t(lang, "sum.owed_over", { amt: formatINR(owed), n: over, days: OVERDUE_DAYS }) : t(lang, "sum.owed", { amt: formatINR(owed) }));
+  }
+  if (topay > 0) out.push(t(lang, "sum.topay", { amt: formatINR(topay) }));
+  const room = Math.max(0, 4 - out.length);
+  return [...out, ...insightList.slice(0, Math.min(1, room)).map((i) => renderInsight(i, lang))];
+}
+
 export async function buildSummary(db: TenantDb, kind: "DAILY" | "WEEKLY" | "MONTHLY", today: DateStr, lang: Lang): Promise<string> {
   let p: Period;
   let head: string;
@@ -327,7 +355,7 @@ export async function buildSummary(db: TenantDb, kind: "DAILY" | "WEEKLY" | "MON
   if (!rows.length) return `${head}\n${t(lang, "sum.empty")}`;
   const s = summarize(rows);
   const body = summaryText(s, periodLabel(p, lang), lang).split("\n").slice(1).join("\n");
-  const extra = kind === "DAILY" ? (await gatherInsights(db, today)).slice(0, 2).map((i) => renderInsight(i, lang)) : [];
+  const extra = kind === "DAILY" ? await dailyExtras(db, today, rows, lang) : [];
   const days = byDay(rows, p.from, p.to).filter((d) => d.sales || d.spend).length;
   return [head, body, ...extra, ...(kind !== "DAILY" && days < 3 ? [t(lang, "q.few_data", { n: days })] : []), t(lang, "q.not_profit")].join("\n\n");
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildPostings } from "../postings";
-import { openCreditDates, byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, unusualExpenses, type TxnRow } from "./analytics";
+import { openCreditDates, byDay, categoryChanges, contribution, insights, paidToParties, spendByCategory, summarize, unusualExpenses, bestSeller, vsUsualDay, type TxnRow } from "./analytics";
 import { TXN_TYPES } from "../domain";
 
 let n = 0;
@@ -97,5 +97,24 @@ describe("openCreditDates", () => {
   it("part payment leaves the oldest credit open; fully paid parties are absent", () => {
     expect(openCreditDates([r("CREDIT_GIVEN", 1000, "2026-01-01"), r("CUSTOMER_PAYMENT", 400, "2026-01-05")]).get("p1")).toBe("2026-01-01");
     expect(openCreditDates([r("CREDIT_GIVEN", 1000, "2026-01-01"), r("CUSTOMER_PAYMENT", 1000, "2026-01-05")]).has("p1")).toBe(false);
+  });
+});
+
+describe("smarter daily summary", () => {
+  const today = "2026-12-12";
+  const back = (n: number) => new Date(Date.parse(`${today}T00:00:00Z`) - n * 86_400_000).toISOString().slice(0, 10);
+  const sale = (date: string, amountMinor: number, description: string | null = null) => row({ type: "INCOME", date, amountMinor, categorySlug: "sales", description });
+
+  it("compares with the usual same weekday, and says nothing on thin history", () => {
+    const hist = [7, 14, 21].map((d) => sale(back(d), 100000));
+    expect(vsUsualDay([sale(today, 150000)], hist, today)).toMatchObject({ usualMinor: 100000, pct: 50 });
+    expect(vsUsualDay([sale(today, 150000)], hist.slice(0, 2), today)).toBeNull();
+    expect(vsUsualDay([sale(today, 105000)], hist, today)).toBeNull(); // within 15%
+    expect(vsUsualDay([sale(today, 150000)], [1, 2, 3].map((d) => sale(back(d), 100000)), today)).toBeNull(); // other weekdays do not count
+  });
+
+  it("names the best seller only when there is something to compare", () => {
+    expect(bestSeller([sale(today, 3000, "Veg puff")])).toBeNull();
+    expect(bestSeller([sale(today, 3000, "Veg puff"), sale(today, 3000, "veg puff"), sale(today, 4000, "Tea")])).toEqual({ name: "Veg puff", amountMinor: 6000 });
   });
 });

@@ -315,3 +315,36 @@ export function openCreditDates(rows: Pick<TxnRow, "type" | "amountMinor" | "dat
   }
   return out;
 }
+
+const weekdayOf = (d: DateStr) => new Date(`${d}T00:00:00Z`).getUTCDay();
+
+/**
+ * Today's sales against this shop's own usual for the same weekday (the last 8 weeks). Said only with at least 3 comparable days with sales
+ * and a clear gap (15% and ₹100), so a thin history never makes a claim.
+ */
+export function vsUsualDay(todayRows: TxnRow[], history: TxnRow[], today: DateStr): { nowMinor: number; usualMinor: number; pct: number } | null {
+  const now = summarize(todayRows).sales;
+  if (now <= 0) return null;
+  const dow = weekdayOf(today);
+  const byDate = new Map<string, TxnRow[]>();
+  for (const r of history) if (r.date < today && diffDays(r.date, today) <= 56 && weekdayOf(r.date) === dow) byDate.set(r.date, [...(byDate.get(r.date) ?? []), r]);
+  const days = [...byDate.values()].map((rs) => summarize(rs).sales).filter((s) => s > 0);
+  if (days.length < 3) return null;
+  const usual = Math.round(days.reduce((s, x) => s + x, 0) / days.length);
+  const pct = Math.round(((now - usual) / usual) * 100);
+  return Math.abs(pct) >= 15 && Math.abs(now - usual) >= 10_000 ? { nowMinor: now, usualMinor: usual, pct } : null;
+}
+
+/** The item that brought in the most money, when there are at least two named items to compare. */
+export function bestSeller(rows: TxnRow[]): { name: string; amountMinor: number } | null {
+  const by = new Map<string, { name: string; amountMinor: number }>();
+  for (const r of rows) {
+    if (r.type !== "INCOME" || !r.description) continue;
+    const k = r.description.trim().toLowerCase();
+    const e = by.get(k) ?? { name: r.description.trim(), amountMinor: 0 };
+    e.amountMinor += r.amountMinor;
+    by.set(k, e);
+  }
+  const list = [...by.values()].sort((x, y) => y.amountMinor - x.amountMinor);
+  return list.length >= 2 ? list[0] : null;
+}
