@@ -19,7 +19,7 @@ import { findAmounts, formatINR, rupeesToMinor } from "../money";
 import { interpret } from "../nlu/interpret";
 import { interpretFragment } from "../nlu/fragments";
 import { readFollowUp } from "../nlu/followup";
-import { readCorrection, readQuantityOnly, readQueryFollowUp, readRepeat, stripSameWay } from "../nlu/dialogue";
+import { cashForecast, readBulkFix, readCorrection, readQuantityOnly, readQueryFollowUp, readRepeat, stripSameWay, type BulkFix } from "../nlu/dialogue";
 import { interpretByRules } from "../nlu/rules";
 import { incomeFor, inferFromSales, productOf } from "../nlu/products";
 import { applyMemory, itemKey, priceKey } from "../nlu/memory";
@@ -541,7 +541,12 @@ async function confirmEdit(env: Env, f: FoundTxn, change: Change): Promise<OutMs
   return [{ text: t(env.lang, "edit.confirm", { what: labelFor(f, env.lang), old: r.old, new: r.new }), buttons: yesNoButtons(id, env.lang) }];
 }
 
-async function answerEditPick(env: Env, id: string, p: EditP & { confirm?: boolean; txnId?: string; next?: Resolved; learn?: Learn | null; altNext?: Resolved }, a: Answer): Promise<OutMsg[] | null> {
+async function answerEditPick(env: Env, id: string, p: EditP & { bulk?: { ids: string[]; category: string | null; mode: string | null; item: string }; confirm?: boolean; txnId?: string; next?: Resolved; learn?: Learn | null; altNext?: Resolved }, a: Answer): Promise<OutMsg[] | null> {
+  if (p.bulk) {
+    if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
+    if (!(await claim(env, id))) return [{ text: t(p.lang, "stale") }];
+    return a.kind === "no" ? [{ text: t(p.lang, "cancelled") }] : runBulk(env, p.bulk);
+  }
   // Step 2: the person has seen "Change milk: ₹500 → ₹450?" and says yes or no
   if (p.confirm && p.txnId && p.next) {
     if (a.kind !== "yes" && a.kind !== "no") return a.kind === "option" ? [{ text: t(p.lang, "still_waiting") }] : null;
@@ -1510,6 +1515,69 @@ async function receiptPicture(env: Env, q: QuerySpec): Promise<OutMsg | null> {
   }
 }
 
+const BULK_MAX = 50;
+
+/** "move all milk to supplies", "mark all milk from yesterday as UPI": finds the entries, says how many, and changes them only after one Yes. */
+async function bulkFix(env: Env, text: string): Promise<OutMsg[] | null> {
+  const fix = readBulkFix(text);
+  if (!fix) return null;
+  const { lang } = env;
+  if (!can(env.member.role, "edit")) return [{ text: t(lang, "perm.denied") }];
+  let target: { category?: string; mode?: PaymentMode; label: string };
+  if ("category" in fix.set) {
+    const cat = findCategory(fix.set.category, env.ctx.cats);
+    if (!cat) return null;
+    target = { category: cat.slug, label: categoryLabel(cat.slug, cat.name, lang) };
+  } else target = { mode: fix.set.mode, label: MODE_LABEL[fix.set.mode][lang] };
+  const found = await findTargets(env.db, { which: null, category: null, item: fix.item, party: null, date: null, amount: null, type: null }, env.ctx.parties, BULK_MAX + 1);
+  const range = fix.period ? resolvePeriod(fix.period, env.today) : null;
+  const all = found.filter((f) => ["INCOME", "EXPENSE", "PURCHASE"].includes(f.type) && (!range || (f.date >= range.from && f.date <= range.to)));
+  const allowed = all.filter((f) => f.createdById === env.member.id || can(env.member.role, "reverse.any"));
+  if (!allowed.length) return [{ text: t(lang, "bulk.none", { item: fix.item }) }];
+  if (allowed.length > BULK_MAX) return [{ text: t(lang, "bulk.too_many", { n: BULK_MAX }) }];
+  if (allowed.some((f) => gateFor(env, f))) return [{ text: t(lang, "bulk.pin") }];
+  const id = await createPending(env, "CONFIRM_EDIT", { mode: "edit", candidates: allowed.map((f) => f.id), change: null, lang, bulk: { ids: allowed.map((f) => f.id), category: target.category ?? null, mode: target.mode ?? null, item: fix.item } });
+  const total = allowed.reduce((s, f) => s + f.amountMinor, 0);
+  return [{ text: t(lang, "bulk.confirm", { n: allowed.length, item: fix.item, total: formatINR(total), to: target.label }), buttons: yesNoButtons(id, lang) }];
+}
+
+async function runBulk(env: Env, b: { ids: string[]; category: string | null; mode: string | null; item: string }): Promise<OutMsg[]> {
+  let done = 0;
+  for (const id of b.ids) {
+    const f = await getLiveTxn(env.db, id);
+    if (!f) continue;
+    let next: Resolved | null = null;
+    if (b.category) { const r = applyChange(env, f, { amount: null, category: b.category, party: null, date: null, description: null }); if (r && r !== "same") next = r.next; }
+    else if (b.mode && f.paymentMode !== b.mode) next = { ...toResolved(f), paymentMode: b.mode as PaymentMode };
+    if (!next || gateFor(env, f)) continue;
+    await execEdit(env, f.id, next, b.category && f.description ? { slug: b.category, alias: f.description } : null);
+    done++;
+  }
+  return [withMenu({ text: t(env.lang, "bulk.done", { n: done }) }, env)];
+}
+
+/** "will my cash last?", "cash forecast": where the money is likely to be at month end, said as an estimate. */
+async function forecastCommand(env: Env, text: string): Promise<OutMsg[] | null> {
+  if (!/\b(cash\s*forecast|forecast(?:\s+my)?\s+cash|will\s+(?:my\s+|the\s+)?(?:cash|money)\s+(?:last|be\s+enough)|cash\s+(?:needed|required)\s+(?:this|till|by)\s+month|month\s*end\s+cash)\b/i.test(text)) return null;
+  const { lang } = env;
+  if (!can(env.member.role, "query.full")) return [{ text: t(lang, "perm.denied") }];
+  const month = env.today.slice(0, 7);
+  const [b, recs, rows] = await Promise.all([balances(env.db), env.db.recurring.findMany({}), loadRows(env.db, { from: addDays(env.today, -13), to: env.today })]);
+  const unpaid = recs.filter((r) => r.lastPeriod !== month);
+  const byDay = new Map<string, { date: string; sales: number; spend: number }>();
+  for (const r of rows) { const c = contribution(r); const d = byDay.get(r.date) ?? { date: r.date, sales: 0, spend: 0 }; d.sales += c.sales; d.spend += c.purchases + c.opex + c.salary; byDay.set(r.date, d); }
+  const left = Number(endOfMonth(env.today).slice(8)) - Number(env.today.slice(8));
+  const f = cashForecast({ nowMinor: b.cashMinor + b.bankMinor, dueMinor: unpaid.reduce((s, r) => s + r.amountMinor, 0), rows: [...byDay.values()], today: env.today, daysLeft: left });
+  if (!f) return [withMenu({ text: t(lang, "fc.thin") }, env)];
+  const lines = [t(lang, "fc.now", { amt: formatINR(f.nowMinor) })];
+  if (unpaid.length) lines.push(t(lang, "fc.due", { list: unpaid.map((r) => `${budgetName(env, r.categorySlug)} ${formatINR(r.amountMinor)}`).join(", ") }));
+  if (left > 0) lines.push(t(lang, "fc.pace", { days: f.basedOnDays, in: formatINR(f.perDayIn * f.daysLeft), out: formatINR(f.perDayOut * f.daysLeft), left }));
+  lines.push(t(lang, "fc.end", { amt: formatINR(Math.abs(f.endMinor)), sign: f.endMinor < 0 ? "-" : "" }));
+  if (f.endMinor < 0) lines.push(t(lang, "fc.short", { amt: formatINR(-f.endMinor) }));
+  lines.push(t(lang, "q.not_profit"));
+  return [withMenu({ text: lines.join("\n") }, env)];
+}
+
 const autoRemindOn = (env: Env) => !!(env.biz.settings as { autoRemind?: boolean } | null)?.autoRemind;
 
 /** "auto reminders", "auto reminders on", "turn off auto reminders": show or change the automatic customer reminders. */
@@ -1587,7 +1655,7 @@ async function handleNew(env: Env, inb: Inbound): Promise<OutMsg[]> {
   if (ar) return ar;
   const fu = await followUpLast(env, text);
   if (fu) return fu;
-  const talk = (await quantityForLast(env, text)) ?? (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));
+  const talk = (await bulkFix(env, text)) ?? (await forecastCommand(env, text)) ?? (await quantityForLast(env, text)) ?? (await correctLast(env, text)) ?? (await repeatLast(env, inb, text)) ?? (await sameWayEntry(env, inb, text)) ?? (await followUpQuery(env, text));
   if (talk) return talk;
   if (can(env.member.role, "record") && looksLikeNarration(text) && (getCoach(env).teach === "offered" || (hasCue(text).sell && hasCue(text).buy))) return learnFromNarration(env, text);
   const i = await interpret(text, env.ctx.nlu);

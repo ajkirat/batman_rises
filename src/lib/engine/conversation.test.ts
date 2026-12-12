@@ -1514,4 +1514,42 @@ describe.skipIf(!up)("talking like a person", () => {
     const days = await tap(phone, ask[0].buttons![0].id);
     expect(days[0].list!.rows).toHaveLength(7);
   });
+
+  it("'move all milk to supplies' asks once, then changes every milk entry", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [100, 120, 140]) await send(phone, `milk ${a}`);
+    await send(phone, "sugar 50");
+    const ask = await send(phone, "move all milk to supplies");
+    expect(all(ask)).toMatch(/Change 3 “milk” entries/);
+    expect(await db.transaction.count({ where: { reversedAt: null, reversesId: null, category: { slug: "supplies" } } })).toBe(0);
+    expect(all(await tap(phone, ask[0].buttons![0].id))).toMatch(/3 entries changed/);
+    const rows = await db.transaction.findMany({ where: { reversedAt: null, reversesId: null }, include: { category: true } });
+    expect(rows.filter((x) => x.description?.toLowerCase() === "milk").every((x) => x.category?.slug === "supplies")).toBe(true);
+    expect(rows.find((x) => x.description?.toLowerCase() === "sugar")!.category?.slug).not.toBe("supplies");
+  });
+
+  it("'mark all milk as upi' and 'No' leaves things alone", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    for (const a of [100, 120]) await send(phone, `milk ${a}`);
+    const ask = await send(phone, "mark all milk as upi");
+    await tap(phone, ask[0].buttons![1].id);
+    expect((await db.transaction.findMany({ where: { reversedAt: null, reversesId: null } })).every((x) => x.paymentMode === "CASH")).toBe(true);
+    const again = await send(phone, "mark all milk as upi");
+    await tap(phone, again[0].buttons![0].id);
+    expect((await db.transaction.findMany({ where: { reversedAt: null, reversesId: null } })).every((x) => x.paymentMode === "UPI")).toBe(true);
+  });
+
+  it("the cash forecast asks for more entries when there is little history", async () => {
+    const { phone } = await newBusiness("tea_shop");
+    await send(phone, "milk 100");
+    expect(all(await send(phone, "will my cash last?"))).toMatch(/about a week of entries/);
+  });
+
+  it("the daily summary points at a monthly payment that is due but not recorded", async () => {
+    const { phone, db } = await newBusiness("tea_shop");
+    await send(phone, "milk 100");
+    await db.recurring.create({ data: { businessId: "", categorySlug: "rent", type: "EXPENSE", amountMinor: 1200000, dayOfMonth: 1 } });
+    const text = await buildSummary(db, "DAILY", todayIn("Asia/Kolkata", new Date()), "en");
+    expect(text).toMatch(/not recorded this month yet/);
+  });
 });

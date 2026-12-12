@@ -78,3 +78,38 @@ export function readQuantityOnly(text: string): { quantity: number; unit: string
   const m = text.trim().match(new RegExp(`^(\\d+(?:\\.\\d+)?)\\s*(${UNITS})\\W*$`, "i"));
   return m && Number(m[1]) > 0 ? { quantity: Number(m[1]), unit: m[2].toLowerCase() } : null;
 }
+
+export type BulkFix = { item: string; period: "today" | "yesterday" | "this_week" | "last_week" | "this_month" | null; set: { category: string } | { mode: "CASH" | "UPI" | "CARD" | "BANK" } };
+
+const PERIOD_WORDS: [RegExp, NonNullable<BulkFix["period"]>][] = [[/\btoday\b/, "today"], [/\byesterday\b/, "yesterday"], [/\bthis week\b/, "this_week"], [/\blast week\b/, "last_week"], [/\bthis month\b/, "this_month"]];
+
+/** "move all milk to supplies", "mark all milk from yesterday as upi": one fix for many entries, said in plain words. Needs the word "all". */
+export function readBulkFix(text: string): BulkFix | null {
+  let t = normalize(text).replace(/[?.!]+$/, "").trim();
+  if (!/\ball\b/.test(t) || t.split(" ").length > 14) return null;
+  let period: BulkFix["period"] = null;
+  for (const [re, p] of PERIOD_WORDS) if (re.test(t)) { period = p; t = t.replace(re, " ").replace(/\b(of|from|on|for)\s*(?=\b(to|as|into)\b|$)/, " ").replace(/\s+/g, " ").trim(); break; }
+  const mode = t.match(/^(?:mark|set|make|change|put)\s+all\s+(.+?)(?:\s+(?:entries|expenses|payments))?\s+(?:from\s+|of\s+)?(?:as|to|was)\s+(upi|cash|card|bank)$/);
+  if (mode) return { item: mode[1].replace(/^the\s+/, "").trim(), period, set: { mode: mode[2].toUpperCase() as "UPI" } };
+  const cat = t.match(/^(?:move|change|put|shift|set|make)\s+all\s+(.+?)(?:\s+(?:entries|expenses|items))?\s+(?:to|as|into|under)\s+(.+)$/);
+  if (cat && !/^(upi|cash|card|bank)$/.test(cat[2])) return { item: cat[1].replace(/^the\s+/, "").trim(), period, set: { category: cat[2].trim() } };
+  return null;
+}
+
+export type Forecast = { nowMinor: number; dueMinor: number; perDayIn: number; perDayOut: number; daysLeft: number; endMinor: number; basedOnDays: number };
+
+/**
+ * Money at the end of the month if the last two weeks carry on, after the monthly payments still to come. An estimate: said only with a week or
+ * more of entries, and the pace is averaged over the days since the first entry in the window.
+ */
+export function cashForecast(o: { nowMinor: number; dueMinor: number; rows: { date: string; sales: number; spend: number }[]; today: string; daysLeft: number }): Forecast | null {
+  const days = new Set(o.rows.filter((r) => r.sales || r.spend).map((r) => r.date));
+  if (days.size < 7) return null;
+  const first = [...days].sort()[0];
+  const window = Math.max(7, Math.min(14, diffDaysSimple(first, o.today) + 1));
+  const sales = o.rows.reduce((s, r) => s + r.sales, 0);
+  const spend = o.rows.reduce((s, r) => s + r.spend, 0);
+  const perDayIn = Math.round(sales / window), perDayOut = Math.round(spend / window);
+  return { nowMinor: o.nowMinor, dueMinor: o.dueMinor, perDayIn, perDayOut, daysLeft: o.daysLeft, endMinor: o.nowMinor + (perDayIn - perDayOut) * o.daysLeft - o.dueMinor, basedOnDays: window };
+}
+const diffDaysSimple = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);

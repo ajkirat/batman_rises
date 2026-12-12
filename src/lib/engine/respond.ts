@@ -328,8 +328,16 @@ const WEEKDAYS: Record<Lang, string[]> = {
 
 /** The lines that make the daily message more than numbers: how today compares with a usual day, the best seller, and money waiting on either side. At most four. */
 async function dailyExtras(db: TenantDb, today: DateStr, todayRows: TxnRow[], lang: Lang): Promise<string[]> {
-  const [history, parties, insightList] = await Promise.all([loadRows(db, { from: addDays(today, -56), to: today }), loadParties(db), gatherInsights(db, today)]);
+  const [history, parties, insightList, recs, counts] = await Promise.all([
+    loadRows(db, { from: addDays(today, -56), to: today }), loadParties(db), gatherInsights(db, today),
+    db.recurring.findMany({ where: { dayOfMonth: { lte: Number(today.slice(8)) }, OR: [{ lastPeriod: null }, { lastPeriod: { not: today.slice(0, 7) } }] }, take: 2 }),
+    db.cashCount.findMany({ where: { at: { gte: new Date(Date.parse(`${today}T00:00:00Z`) - 7 * 86_400_000) } }, orderBy: { at: "desc" }, take: 1 }),
+  ]);
   const out: string[] = [];
+  // things to look at before they become a problem: a monthly payment that is due but not recorded, a cash count that came up short
+  for (const rc of recs) out.push(t(lang, "nudge.rec_missing", { name: categoryLabel(rc.categorySlug, rc.categorySlug, lang), amt: formatINR(rc.amountMinor) }));
+  const cc = counts[0];
+  if (cc && cc.expectedMinor - cc.countedMinor >= 10_000) out.push(t(lang, "nudge.cash_short", { diff: formatINR(cc.expectedMinor - cc.countedMinor) }));
   const vs = vsUsualDay(todayRows, history, today);
   if (vs) out.push(t(lang, vs.pct > 0 ? "sum.vs_up" : "sum.vs_down", { diff: formatINR(Math.abs(vs.nowMinor - vs.usualMinor)), day: WEEKDAYS[lang][new Date(`${today}T00:00:00Z`).getUTCDay()], usual: formatINR(vs.usualMinor) }));
   const best = bestSeller(todayRows);
@@ -341,7 +349,7 @@ async function dailyExtras(db: TenantDb, today: DateStr, todayRows: TxnRow[], la
     out.push(over ? t(lang, "sum.owed_over", { amt: formatINR(owed), n: over, days: OVERDUE_DAYS }) : t(lang, "sum.owed", { amt: formatINR(owed) }));
   }
   if (topay > 0) out.push(t(lang, "sum.topay", { amt: formatINR(topay) }));
-  const room = Math.max(0, 4 - out.length);
+  const room = Math.max(0, 5 - out.length);
   return [...out, ...insightList.slice(0, Math.min(1, room)).map((i) => renderInsight(i, lang))];
 }
 

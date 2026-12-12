@@ -118,3 +118,20 @@ describe("smarter daily summary", () => {
     expect(bestSeller([sale(today, 3000, "Veg puff"), sale(today, 3000, "veg puff"), sale(today, 4000, "Tea")])).toEqual({ name: "Veg puff", amountMinor: 6000 });
   });
 });
+
+import { cashForecast, readBulkFix } from "../nlu/dialogue";
+describe("cash forecast and bulk fixes", () => {
+  const days = (n: number, sales: number, spend: number) => Array.from({ length: n }, (_, i) => ({ date: `2026-12-${String(i + 1).padStart(2, "0")}`, sales, spend }));
+  it("estimates month end from the recent pace, and says nothing on thin history", () => {
+    expect(cashForecast({ nowMinor: 600000, dueMinor: 0, rows: days(5, 100000, 50000), today: "2026-12-12", daysLeft: 19 })).toBeNull();
+    const f = cashForecast({ nowMinor: 600000, dueMinor: 1200000, rows: days(10, 100000, 80000), today: "2026-12-10", daysLeft: 20 })!;
+    expect(f.endMinor).toBe(600000 + (100000 * 10 / 10 - 80000 * 10 / 10) * 20 - 1200000);
+    expect(f.endMinor).toBeLessThan(0);
+  });
+  it("reads 'move all milk to supplies' and 'mark all milk from yesterday as upi'", () => {
+    expect(readBulkFix("move all milk to supplies")).toEqual({ item: "milk", period: null, set: { category: "supplies" } });
+    expect(readBulkFix("mark all milk from yesterday as UPI")).toEqual({ item: "milk", period: "yesterday", set: { mode: "UPI" } });
+    expect(readBulkFix("change all tea powder entries this month to groceries")).toMatchObject({ item: "tea powder", period: "this_month" });
+    expect(readBulkFix("move milk to supplies")).toBeNull(); // needs "all"
+  });
+});
