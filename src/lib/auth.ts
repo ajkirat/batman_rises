@@ -55,6 +55,11 @@ export async function issueOtp(phone: string, now = new Date()): Promise<{ membe
   return { memberId: m.id, code };
 }
 
+/** A code that could not be delivered must not block the next request: retire it so "send again" works at once. */
+export async function discardOtp(memberId: string, now = new Date()) {
+  await rawDb.loginCode.updateMany({ where: { memberId, kind: "OTP", usedAt: null }, data: { usedAt: now } });
+}
+
 export async function verifyOtp(phone: string, code: string, now = new Date()) {
   if (!/^\d{6}$/.test(code)) return null;
   const m = await rawDb.member.findUnique({ where: { phoneHash: phoneHash(phone) } });

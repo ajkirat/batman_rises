@@ -12,7 +12,7 @@ export default async function Login({ searchParams }: { searchParams: Promise<{ 
       <h1 className="mt-8 text-2xl font-bold text-[var(--ink)]">Sign in</h1>
       {sp.step === "code" ? (
         <form action={submitCode} className="mt-6">
-          <p className="text-sm text-[var(--muted)]">If this number is registered, we sent a 6-digit code on WhatsApp. It can take a minute. Please wait before asking for another one.</p>
+          <p className="text-sm text-[var(--muted)]">If this number is registered, we sent a 6-digit code on WhatsApp. It can take a minute. Please wait before asking for another one. Still nothing? Send "dashboard" to Namma Paisa on WhatsApp and it will reply with a sign-in link.</p>
           <input type="hidden" name="phone" value={sp.phone ?? ""} />
           <label className="mt-4 block text-sm font-medium">Code<input name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} className={input} required /></label>
           {sp.error && <p role="alert" className="mt-2 text-sm text-red-700">That code did not work. Check it, or request a new one.</p>}

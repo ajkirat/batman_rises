@@ -1,6 +1,6 @@
 "use server";
 import { redirect } from "next/navigation";
-import { issueOtp, rateLimit, verifyOtp } from "@/lib/auth";
+import { discardOtp, issueOtp, rateLimit, verifyOtp } from "@/lib/auth";
 import { sendMessages } from "@/lib/channels/whatsapp";
 import { phoneHash, waNumber } from "@/lib/crypto";
 import { startSession } from "@/lib/session";
@@ -10,7 +10,10 @@ export async function requestCode(form: FormData) {
   const phone = String(form.get("phone") ?? "").trim();
   if (phone.replace(/\D/g, "").length >= 10 && (await rateLimit(`otp:${phoneHash(phone)}`, 5, 3600))) {
     const otp = await issueOtp(phone);
-    if (otp) await sendMessages(waNumber(phone), [{ text: `Namma Paisa sign-in code: ${otp.code}\nValid for 10 minutes. Do not share it with anyone.` }]).catch((e) => console.error("otp send failed:", e.message));
+    if (otp) await sendMessages(waNumber(phone), [{ text: `Namma Paisa sign-in code: ${otp.code}\nValid for 10 minutes. Do not share it with anyone.` }]).catch(async (e) => {
+      console.error("otp send failed:", e.message);
+      await discardOtp(otp.memberId); // not delivered: do not make them wait a minute for nothing
+    });
   }
   redirect(`/login?step=code&phone=${encodeURIComponent(phone)}`);
 }
